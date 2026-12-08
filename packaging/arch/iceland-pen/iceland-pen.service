@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# From jstockdale/ubuntu-oneplus-pad-4 5662423 (iceland-pen.service); iceland change: any SPI bus number.
+[Unit]
+Description=OnePlus Pad 4: pen handshake bridge (Stylo Pro over Bluetooth)
+After=bluetooth.service
+Requires=bluetooth.service
+ConditionPathExists=/etc/iceland/pen.conf
+ConditionPathExistsGlob=/sys/bus/spi/devices/spi*/pen_uplink
+
+[Service]
+Type=simple
+# the daemon reads /etc/iceland/pen.conf; its [pen] sysfs line is written at start from the found device
+ExecStartPre=/bin/sh -c 'd=$$(/usr/libexec/iceland/iceland-pen-sysfs) && sed -i "s#^sysfs = .*#sysfs = $$d#" /etc/iceland/pen.conf'
+ExecStart=/usr/libexec/iceland/iceland-pen
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+# OPTIONAL: turn off libinput's tablet input smoothing for the
+# OnePlus Pad 4 built-in pen. libinput smooths every non-AES tablet by default (a short sample
+# history, src/evdev-tablet.c tablet_init_smoothing); on a display pen that shows as the ink
+# trailing the tip. AttrTabletSmoothing=0 removes the history (libinput >= 1.21, still in 1.32).
+# Install as /etc/libinput/local-overrides.quirks content or /usr/share/libinput/99-iceland-pen.quirks.
+# Undo: delete the file and restart the session. Check: libinput quirks list /dev/input/eventN
+[OnePlus Pad 4 NT36536 pen: no smoothing]
+MatchName=NVTCapacitivePen
+MatchUdevType=tablet
+AttrTabletSmoothing=0

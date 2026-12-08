@@ -1,0 +1,38 @@
+# Maintainer: iceland project <noreply@iceland.invalid>
+# SPDX-License-Identifier: BSD-3-Clause
+# iceland-pen: the OnePlus Stylo Pro pen handshake bridge for the OnePlus Pad 4 (issue iceland-mainline #1).
+# Source: jstockdale/ubuntu-oneplus-pad-4 5662423 (John Stockdale, 4 Nov 2026), BSD-3-Clause, files unchanged
+# except: pen.conf has no fixed sysfs path (iceland-pen-sysfs finds the SPI device that has pen_uplink and writes
+# /run/iceland/pen.conf), the unit waits for any spi*/pen_uplink, and the libwacom file goes to /usr/share/libwacom.
+# Needs a kernel with the nt36536 pen patches (pen scan enable + OPP handshake + pen_input: jstockdale 0040-0042,
+# 0063, 0091, 0092); without them the unit's condition keeps it idle. The pen is bonded once with bluetoothctl.
+pkgname=iceland-pen
+pkgver=0.2.34
+pkgrel=1
+pkgdesc='OnePlus Pad 4: Stylo Pro pen handshake bridge (BLE <-> NT36536), libwacom and udev match'
+arch=(any)
+url='https://github.com/mzakamin-hub/iceland-mainline'
+license=('BSD-3-Clause')
+depends=(python python-dbus python-pyudev python-gobject bluez libwacom)
+backup=(etc/iceland/pen.conf)
+source=(iceland-pen iceland-pen-sysfs iceland-pen.service pen.conf 74-iceland-pen.rules oneplus-pad4.tablet LICENSE 99-iceland-pen-nosmoothing.quirks)
+sha256sums=('3e8d6ec6dc52eafd1e95522eb97ac79879f05e5fb9977a998d15e8da5b2bf6e6' 'c1ac2d90fdc4cd55db8b2d82efa1e6ab25b715f24f49a677dd15435c9f22ddb1' 'ee0cf8abb7ae28b2271d42e9ef7c593a01c710530b341c122e346c20c983a9ca' '69e080fa26345f74e81669a9f5eb8c2ff0ee47333ecd2f3214832a3b9c1fc118' 'a1103f0eb3b7bfda0a3b6d077c6d4813fbf0fb7ea36f1bfdc31ef53be8ec8f83' 'd6d88a69e2d457b34d5162d674336e5bc284682016ca5fd48475b48f183ee6e1' '495ff288236e1949ee77f49dd75afee61161a7be3e75a2fd0f95e9db147c0d00' '48e434d6a0260722ba76908678def7d7903afa26fa273d28330922c29b21db3f')
+check() {
+  cd "$srcdir"
+  python3 -m py_compile iceland-pen
+  bash -n iceland-pen-sysfs
+  grep -q '^DeviceMatch=i2c|0603|6536$' oneplus-pad4.tablet
+}
+package() {
+  cd "$srcdir"
+  install -Dm0755 iceland-pen "$pkgdir/usr/libexec/iceland/iceland-pen"
+  install -Dm0755 iceland-pen-sysfs "$pkgdir/usr/libexec/iceland/iceland-pen-sysfs"
+  install -Dm0644 iceland-pen.service "$pkgdir/usr/lib/systemd/system/iceland-pen.service"
+  install -Dm0644 pen.conf "$pkgdir/etc/iceland/pen.conf"
+  install -Dm0644 74-iceland-pen.rules "$pkgdir/usr/lib/udev/rules.d/74-iceland-pen.rules"
+  install -Dm0644 oneplus-pad4.tablet "$pkgdir/usr/share/libwacom/oneplus-pad4.tablet"
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # OPTIONAL, inactive: libinput reads quirks only from /usr/share/libinput/*.quirks and
+  # /etc/libinput/local-overrides.quirks; this copy under doc/ changes nothing until it is copied there by hand
+  install -Dm0644 99-iceland-pen-nosmoothing.quirks "$pkgdir/usr/share/doc/$pkgname/99-iceland-pen-nosmoothing.quirks.example"
+}

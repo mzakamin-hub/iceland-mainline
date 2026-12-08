@@ -1,0 +1,8 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-3-Clause
+# iceland-pen-sysfs: the touch controller's SPI bus number is not fixed. Find the SPI device that exposes pen_uplink
+# and print its path (used by iceland-pen.service through ICELAND_PEN_SYSFS). Read-only.
+for p in /sys/bus/spi/devices/spi*/pen_uplink; do
+  [ -e "$p" ] && { dirname "$p"; exit 0; }
+done
+exit 1
