@@ -20,7 +20,18 @@
 # run level on the command line, a missing target / guard unit or a masked guard.
 # Off switches: iceland.charging=0 on the kernel command line (nothing is read), CHARGING_PON=0 in
 # /etc/iceland/boot.conf (the log is not read; ABL's mode and iceland.charging=1 stay the generator's).
-# Exit 0 always. Test hooks: ICELAND_CMDLINE ICELAND_DT_CHOSEN ICELAND_UNITDIR ICELAND_ETCDIR ICELAND_KMSG
+# 0.28.53-23 (owner 27 Nov 2026): a charger boot is also one whose kernel command line or /proc/bootconfig says so
+# (androidboot.mode=charger, oplusboot.mode=charger, androidboot.startupmode=*charger*: the bootloader's own mark;
+# with these the PON log is not needed). CHARGER_BOOT in boot.conf chooses what a charger boot does: mode (the
+# default, also when the key is missing) = the charging mode (iceland-charging.target: the battery screen).
+# off (expert only) = systemctl --no-block poweroff at once. A power-off with the cable in comes back as a new
+# charger power-on on Qualcomm (15 Oct 2026; the normal design), so off needs its loop guard: Loop guard: /var/lib/iceland/charger-boot.state keeps the time of that power-off;
+# when the next charger-only power-on comes less than LOOP_S (600 s) later, or the clock is not trustworthy (before
+# 2026) and such a power-off is on record, the PMIC powered on again by itself with the cable in: this boot takes the
+# charging mode instead (no second power-off). A normal power-on (power key, reboot) clears the record.
+# mode = the charging mode as before (iceland-charging.target). iceland.charging=1 (tests) and ABL's charger mode
+# (the generator) keep the charging mode. The charger and the PMIC are never written.
+# Exit 0 always. Test hooks: ICELAND_STATE ICELAND_NOW ICELAND_CMDLINE ICELAND_DT_CHOSEN ICELAND_UNITDIR ICELAND_ETCDIR ICELAND_KMSG
 # ICELAND_PON_LOG ICELAND_BOOT_CONF ICELAND_PON_TIMEOUT ICELAND_PON_WAIT ICELAND_EARLY ICELAND_RUN ICELAND_SYSTEMCTL.
 CMDLINE=${ICELAND_CMDLINE:-/proc/cmdline}
 DT=${ICELAND_DT_CHOSEN:-/proc/device-tree/chosen}
@@ -33,7 +44,10 @@ PONTIMEOUT=${ICELAND_PON_TIMEOUT:-6}
 PONWAIT=${ICELAND_PON_WAIT:-4}
 EARLY=${ICELAND_EARLY:-/run/systemd/generator.early}
 RUN=${ICELAND_RUN:-/run/iceland}
+BOOTCFG=${ICELAND_BOOTCONFIG:-/proc/bootconfig}
 SYSTEMCTL=${ICELAND_SYSTEMCTL:-systemctl}
+STATE=${ICELAND_STATE:-/var/lib/iceland/charger-boot.state}
+LOOP_S=600
 TARGET=iceland-charging.target
 GUARD=iceland-battery-guard.service
 MARK=$RUN/charging-detect
@@ -51,6 +65,13 @@ case "$cl" in *" iceland.charging=0 "*) done_ "iceland.charging=0 on the command
 case "$(readlink "$EARLY/default.target" 2>/dev/null)" in
 */$TARGET) done_ "iceland-charging-generator chose $TARGET at boot (ABL boot mode: ${mode:-none}; iceland.charging=1: $(case "$cl" in *" iceland.charging=1 "*) echo yes ;; *) echo no ;; esac)): the PMIC PON log is not read" ;;
 esac
+# 0.28.53-23: the bootloader's own charger mark (command line / bootconfig) counts without the PON log
+chg=
+for a in $cl; do
+	case "$a" in androidboot.mode=charger|oplusboot.mode=charger|androidboot.startupmode=*charger*) chg="kernel command line: $a" ;; esac
+done
+[ -z "$chg" ] && [ -r "$BOOTCFG" ] && chg=$(grep -m1 -E '^[[:space:]]*androidboot\.(mode|startupmode)[[:space:]]*=[[:space:]]*"?[^"]*charger' "$BOOTCFG" 2>/dev/null | tr -s ' ' | head -c 120) && [ -n "$chg" ] && chg="bootconfig: $chg"
+if [ -z "$chg" ]; then
 grep -q '^CHARGING_PON=0[[:space:]]*$' "$BOOTCONF" 2>/dev/null && done_ "CHARGING_PON=0 in $BOOTCONF: the PMIC PON log is not read, the normal boot"
 [ -x "$PONLOG" ] || done_ "no $PONLOG: the normal boot"
 
@@ -67,6 +88,10 @@ while :; do
 done
 [ "$tries" -gt 1 ] && pon="$pon (try $tries)"
 say="PMIC PON log: ${pon:-no answer} (ABL boot mode: ${mode:-none})"
+else
+	pon="charger ($chg)"; say="$chg (ABL boot mode: ${mode:-none})"
+fi
+case "$pon" in normal\ *) rm -f "$STATE" 2>/dev/null ;; esac   # a power key / reboot start ends a loop record
 case "$pon" in charger\ *) ;; *) done_ "$say -> the normal boot" ;; esac
 
 for a in $cl; do
@@ -80,6 +105,31 @@ done
 case "$($SYSTEMCTL is-active display-manager.service 2>/dev/null)" in
 active|reloading|deactivating) done_ "$say -> the normal boot: the display manager runs already" ;;
 esac
+policy=$(sed -n 's/^CHARGER_BOOT=\([a-z]*\)[[:space:]]*$/\1/p' "$BOOTCONF" 2>/dev/null | tail -n 1)
+case "$policy" in off) ;; *) policy=mode ;; esac
+if [ "$policy" = off ]; then
+	now=${ICELAND_NOW:-$(date +%s)}
+	last=; cnt=0
+	[ -r "$STATE" ] && read -r last cnt < "$STATE" 2>/dev/null
+	case "$last" in ''|*[!0-9]*) last= ;; esac
+	case "$cnt" in ''|*[!0-9]*) cnt=0 ;; esac
+	loop=
+	if [ -n "$last" ]; then
+		if [ "$now" -lt 1767225600 ]; then loop="the clock is not set (before 2026) and a power-off is on record"
+		elif [ $((now - last)) -ge 0 ] && [ $((now - last)) -lt "$LOOP_S" ]; then
+			loop="the previous charger-only power-on was powered off $((now - last)) s ago (the PMIC powered on again with the cable in)"
+		fi
+	fi
+	if [ -z "$loop" ]; then
+		mkdir -p "$(dirname "$STATE")" 2>/dev/null
+		printf '%s %s\n' "$now" $((cnt + 1)) > "$STATE" 2>/dev/null; sync "$STATE" 2>/dev/null
+		printf 'power off\n' > "$MARK" 2>/dev/null
+		log "$say -> power off (CHARGER_BOOT=off in $BOOTCONF): the tablet charges while off"
+		$SYSTEMCTL --no-block poweroff 2>/dev/null || log "systemctl poweroff failed: the boot goes on"
+		exit 0
+	fi
+	say="$say; loop guard: $loop"
+fi
 printf 'charging mode\n' > "$MARK" 2>/dev/null
 if err=$($SYSTEMCTL --no-block isolate "$TARGET" 2>&1); then
 	log "$say -> the charging mode: $TARGET (no desktop; the power key starts it, pulling the cable powers off)"

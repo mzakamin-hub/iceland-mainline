@@ -15,6 +15,9 @@ StartLimitIntervalSec=0
 Type=simple
 ExecStartPre=-/usr/libexec/iceland/iceland-ssc-wait 30
 ExecStart=/usr/libexec/iceland/iceland-cover-detect
+# 0.28.53-27: "systemctl reload" re-reads cover-detect.conf (+ /run/iceland/cover-detect.conf) without a new lid
+# device (a restart makes a new uinput device that powerdevil / UPower do not follow, 0.28.53-22)
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5

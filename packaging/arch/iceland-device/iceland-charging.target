@@ -1,15 +1,21 @@
-# iceland-device 0.28-12 (wf/chgmode): the charging mode of a cable power-on (ABL's off-mode charging start).
-# The default target of such a boot (iceland-charging-generator). Everything of multi-user.target runs - the battery
-# guard (stock limits, JEITA regions, USB-C connector rules, the charge limit), the thermal policy, the firmware and
-# charger services - but not the desktop: no display manager, no session, so no slot marking (iceland-slot-mark) and
-# no kernel trial confirmation (iceland-boot-confirm), which both belong to graphical.target.
-# iceland-charging.service keeps the panel dark, powers off when the cable is pulled and switches to
-# graphical.target at a press of the power key (isolate: this target and its service stop, the desktop starts).
+# iceland-device 0.28-12 (wf/chgmode): the charging mode of a cable power-on (a charger-only power-on, or the
+# bootloader's charger mark). The default target of such a boot (iceland-charging-generator), or isolated by
+# iceland-charging-detect before the display manager.
+# 0.28.53-24 (owner 27 Nov 2026, gains item 5; 26 Nov: 1 % battery, 8.5 W in from a 5 V charger and still -0.55 A):
+# LEAN. Until -23 it required multi-user.target, so the whole system ran (NetworkManager + Wi-Fi, sshd, Tailscale,
+# DroidLoom, chrony, irqbalance, launch boost, ...). Now only what charging needs: basic.target (udev, journald, the
+# file systems, D-Bus' socket), D-Bus itself, logind (power key / lid inhibitor, power-off), the battery guard (stock
+# limits, JEITA regions, USB-C rules, the charge limit), the thermal policy and the charging screen
+# (iceland-charging.service: battery screen, CPU cap, panel dark between screens). An isolate of this target stops
+# everything else; holding the power key isolates graphical.target, which starts the whole system as in a normal boot.
+# Units started by udev for hardware (the sensor hub's hexagonrpcd, the cover detector) may still start in a charger
+# boot by the generator path; an isolate by iceland-charging-detect stops them. No SSH in this mode: read the
+# telemetry lines afterwards with chgmode-measure.tablet.sh.
 [Unit]
-Description=OnePlus Pad 4: charging mode (cable power-on, no desktop)
+Description=OnePlus Pad 4: charging mode (cable power-on, no desktop, only the charging services)
 Documentation=file:///usr/libexec/iceland/iceland-charging
-Requires=multi-user.target
-Wants=iceland-charging.service
-After=multi-user.target iceland-charging.service
+Requires=basic.target
+Wants=dbus.socket dbus.service systemd-logind.service iceland-battery-guard.service iceland-thermal.service iceland-charging.service
+After=basic.target dbus.service systemd-logind.service iceland-battery-guard.service iceland-thermal.service iceland-charging.service
 Conflicts=graphical.target rescue.service rescue.target
 AllowIsolate=yes

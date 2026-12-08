@@ -1,0 +1,660 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-greeter-idle (iceland-device-kde 0.28.53-29): idle handling for the LOGIN SCREEN of the OnePlus Pad 4.
+#
+# Why (28 Nov 2026, tablet journal + UPower history): after reboots the tablet sat on the Plasma Login greeter for
+# 3.5 h at 10.5-12 W with the backlight at its maximum (4095 of 4095). The greeter runs no powerdevil, so nothing
+# dims, blanks or suspends there; systemd-backlight then saved 4095 at the next shutdown, so the next greeter started
+# at full brightness again.
+#
+# What it does, ONLY while seat0's active session is a greeter (logind class "greeter") and seat0 has no local
+# graphical user session, and never in the charging mode (/run/iceland/charging-mode):
+#  - the greeter starts at the user's brightness: for ENFORCE_START_S after the greeter appears, a backlight brighter
+#    than the user's level is set to it (the greeter's KWin may apply its own 100 % a moment after the start);
+#  - DIM_S (60 s) without input: the backlight dims to DIM_PERCENT (30 %) of its level;
+#  - OFF_S (120 s): the panel goes off: kscreen-doctor --dpms off as the greeter's user on its Wayland display (KWin's
+#    own DPMS, the same path the kits' RG4-dpms row uses); if the DSI connector does not read Off 2 s later, the
+#    backlight's bl_power = 4 instead;
+#  - SUSPEND_S (600 s), on battery only: systemctl suspend, unless a block inhibitor on "sleep" exists (test runs'
+#    systemd-inhibit --what=sleep, the battery guard's charger-in block, anybody's);
+#  - a block inhibitor on "idle" (systemd-inhibit --what=idle, e.g. a kit that needs the screen) stops dim / off /
+#    suspend altogether while it exists;
+#  - any input (touchscreen, keys, power key, keyboard, a lid / switch event) wakes the panel (kscreen-doctor --dpms
+#    on, or bl_power 0) and puts the brightness back to the level before the dim;
+#  - SIGUSR1 (the battery guard's power-key press with a charger in, on the greeter): panel off now;
+#  - when the service stops on the greeter (shutdown / reboot), the backlight is set to the user's level first, so
+#    systemd-backlight (it stops after this unit) saves the user's level and not the greeter's maximum.
+# The user's level: sampled while a user session is on seat0 (a value held STABLE_S = 3 min with the panel on, so a
+# powerdevil dim of 60 s or an automatic-brightness ramp is never taken), kept in /var/lib/iceland/greeter-idle/
+# user-brightness; before the first sample: systemd-backlight's saved value if below the maximum, else START_PERCENT
+# (38 %) of the maximum.
+# Input is read from /dev/input/event* (read only, never grabbed: the greeter's KWin gets every event as before);
+# nodes are open only while the greeter is up. With a user session the daemon only reads two small /run files and
+# the backlight every USER_POLL_S (15 s): no CPU to speak of.
+# Settings: /etc/iceland/greeter-idle.conf (ENABLE=no turns it off; systemctl restart iceland-greeter-idle).
+#   iceland-greeter-idle [run] | status
+# Tests: ICELAND_GI_* / ICELAND_* paths below point at a fake tree; ICELAND_GI_DRYRUN=1 prints the commands.
+import glob, json, os, pwd, select, signal, struct, subprocess, sys, syslog, time
+
+E = os.environ.get
+CONF = E("ICELAND_GI_CONF", "/etc/iceland/greeter-idle.conf")
+LOGIND = E("ICELAND_GI_LOGIND", "/run/systemd")              # seats/seat0, sessions/<id> (logind's own state files)
+BACKLIGHT = E("ICELAND_BACKLIGHT", "/sys/class/backlight")
+DRM = E("ICELAND_DRM", "/sys/class/drm")
+PSU = E("ICELAND_PSU", "/sys/class/power_supply")
+INPUT = E("ICELAND_INPUT", "/dev/input")
+INPUT_SYS = E("ICELAND_INPUT_SYS", "/sys/class/input")
+INPUT_DEV = E("ICELAND_GI_INPUT_DEV")                          # tests: one node (a pipe of input_event records)
+USER_RUN = E("ICELAND_USER_RUN", "/run/user")
+STATE = E("ICELAND_GI_STATE", "/var/lib/iceland/greeter-idle")
+SD_BACKLIGHT = E("ICELAND_SD_BACKLIGHT", "/var/lib/systemd/backlight")
+CHGMODE_MARK = E("ICELAND_CHGMODE_MARK", "/run/iceland/charging-mode")
+DRY = E("ICELAND_GI_DRYRUN") == "1"
+FAKE_INHIBITORS = E("ICELAND_GI_INHIBITORS")                   # tests: JSON [[what, who, why, mode], ...]
+DEF = {"ENABLE": "yes", "DIM_S": "60", "OFF_S": "120", "SUSPEND_S": "600", "DIM_PERCENT": "30",
+       "START_PERCENT": "38", "ENFORCE_START_S": "20", "STABLE_S": "180", "USER_POLL_S": "15", "SESSION_POLL_S": "5",
+       "PANEL_METHOD": "auto"}   # auto = KWin DPMS, bl_power if that does not take; dpms; blpower
+EV_SYN, EV_KEY, EV_REL, EV_ABS, EV_SW = 0, 1, 2, 3, 5
+EV_FMT = "llHHi"
+EV_SIZE = struct.calcsize(EV_FMT)
+LONG_BITS = struct.calcsize("l") * 8
+BL_OFF = "4"                                                   # FB_BLANK_POWERDOWN
+RESCAN_S = 30
+CMD_S = 5
+
+
+def log(msg, prio=syslog.LOG_NOTICE):
+    syslog.syslog(prio, msg)
+    if not (E("INVOCATION_ID") and E("JOURNAL_STREAM")):
+        print(msg, flush=True)
+
+
+def rd(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def wr(path, value):
+    if DRY:
+        print("DRYRUN: %s <- %s" % (path, value), flush=True)
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+def kv_file(path):
+    out = {}
+    for line in (rd(path, "") or "").splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def conf():
+    c = dict(DEF)
+    for k, v in kv_file(CONF).items():
+        if k in DEF:
+            c[k] = v.strip('"')
+    return c
+
+
+def fnum(c, k):
+    try:
+        return float(c[k])
+    except (KeyError, ValueError):
+        return float(DEF[k])
+
+
+# ---- logind state (files, no subprocess) ---------------------------------------------------------------------------
+def seat_state():
+    """(mode, uid, why): mode "greeter" when seat0's active session is a greeter and seat0 has no local graphical user
+    session; "user" when such a user session exists; "none" otherwise"""
+    if os.path.exists(CHGMODE_MARK):
+        return "none", None, "charging mode"
+    seat = kv_file(LOGIND + "/seats/seat0")
+    if not seat:
+        return "none", None, "no seat0 state"
+    users, active = [], seat.get("ACTIVE", "")
+    for sid in seat.get("SESSIONS", "").split():
+        s = kv_file(LOGIND + "/sessions/" + sid)
+        if s.get("CLASS", "").startswith("user") and s.get("TYPE") in ("wayland", "x11") and s.get("REMOTE") != "1" \
+                and s.get("STATE") != "closing":
+            users.append(sid)
+    if users:
+        return "user", None, "user session %s" % " ".join(users)
+    a = kv_file(LOGIND + "/sessions/" + active) if active else {}
+    if a.get("CLASS") == "greeter":
+        try:
+            return "greeter", int(a.get("UID", "")), "greeter session %s" % active
+        except ValueError:
+            return "greeter", None, "greeter session %s (uid unknown)" % active
+    return "none", None, "active session %s is %s" % (active or "-", a.get("CLASS", "-"))
+
+
+def inhibitors():
+    """block-mode inhibitors as [(what, who)]; None when logind can't be asked"""
+    if FAKE_INHIBITORS is not None:
+        try:
+            return [(i[0], i[1]) for i in json.loads(FAKE_INHIBITORS) if i[3] == "block"]
+        except (ValueError, IndexError, TypeError):
+            return None
+    try:
+        r = subprocess.run(["busctl", "--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+                            "org.freedesktop.login1.Manager", "ListInhibitors"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=CMD_S)
+        if r.returncode != 0:
+            return None
+        return [(str(i[0]), str(i[1])) for i in json.loads(r.stdout)["data"][0] if i[3] == "block"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def blocked(kind, inh):
+    """who blocks kind ("idle" / "sleep"), [] when nobody; inh None (logind not answering) counts as blocked"""
+    if inh is None:
+        return ["logind not answering"]
+    return [who for what, who in inh if kind in what.split(":")]
+
+
+def on_external_power():
+    """True when a non-battery supply is online (or nothing can be read: the careful side, no suspend)"""
+    seen = False
+    for p in glob.glob(PSU + "/*"):
+        t = rd(p + "/type")
+        if t is None or t == "Battery":
+            continue
+        v = rd(p + "/online")
+        if v is None:
+            continue
+        seen = True
+        if v != "0":
+            return True
+    return not seen
+
+
+# ---- backlight / panel ---------------------------------------------------------------------------------------------
+def backlight():
+    """the panel's backlight directory (the first one that has brightness + max_brightness), or None"""
+    for d in sorted(glob.glob(BACKLIGHT + "/*")):
+        if rd(d + "/max_brightness") and rd(d + "/brightness") is not None:
+            return d
+    return None
+
+
+def bl_get(d, name="brightness"):
+    try:
+        return int(rd(d + "/" + name, ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def dsi_off():
+    """True when a DSI connector reads dpms Off, False when one reads and none is off, None when none reads"""
+    seen = False
+    for p in glob.glob(DRM + "/card*-DSI-*/dpms"):
+        v = rd(p)
+        if v is not None:
+            seen = True
+            if v.lower() == "off":
+                return True
+    return False if seen else None
+
+
+def panel_lit(d):
+    return dsi_off() is not True and (d is None or (bl_get(d, "bl_power") or 0) == 0)
+
+
+def user_level(d):
+    """(level, source) the greeter should use: the sampled user level, systemd-backlight's saved value below the
+    maximum, or START_PERCENT of the maximum"""
+    mx = bl_get(d, "max_brightness") or 0
+    v = None
+    try:
+        v = int(rd(STATE + "/user-brightness", ""))
+    except (TypeError, ValueError):
+        pass
+    if v is not None and 0 < v <= mx:
+        return v, "sampled user level"
+    name = os.path.basename(d)
+    for f in sorted(glob.glob(SD_BACKLIGHT + "/*")):
+        if not f.endswith(":" + name):
+            continue
+        try:
+            s = int(rd(f, ""))
+        except (TypeError, ValueError):
+            continue
+        if 0 < s < mx:
+            return s, "systemd-backlight saved value"
+    return max(1, round(mx * fnum(conf(), "START_PERCENT") / 100.0)), "%s %% of the maximum" % conf()["START_PERCENT"]
+
+
+def save_user_level(v):
+    try:
+        os.makedirs(STATE, mode=0o755, exist_ok=True)
+        t = STATE + "/user-brightness.tmp"
+        with open(t, "w") as f:
+            f.write("%d\n" % v)
+        os.replace(t, STATE + "/user-brightness")
+        return True
+    except OSError as e:
+        log("iceland-greeter-idle: can't keep the user level: %s" % e, syslog.LOG_WARNING)
+        return False
+
+
+def as_user(uid, cmd):
+    """(rc, out) of cmd as uid on that user's Wayland display; (None, why) when it can't run"""
+    try:
+        pw = pwd.getpwuid(uid)
+    except (KeyError, TypeError):
+        return None, "uid %s unknown" % uid
+    rt = "%s/%d" % (USER_RUN, uid)
+    ways = sorted(p for p in glob.glob(rt + "/wayland-*") if not p.endswith(".lock"))
+    if not ways:
+        return None, "no Wayland socket in %s" % rt
+    env = {"PATH": "/usr/bin:/bin", "HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
+           "XDG_RUNTIME_DIR": rt, "WAYLAND_DISPLAY": os.path.basename(ways[0]), "QT_QPA_PLATFORM": "wayland",
+           "XDG_SESSION_TYPE": "wayland"}
+    if os.path.exists(rt + "/bus"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=%s/bus" % rt
+    full = ["setpriv", "--reuid=%d" % uid, "--regid=%d" % pw.pw_gid, "--init-groups"] + cmd
+    if DRY:
+        print("DRYRUN: as %s (%s): %s" % (pw.pw_name, env["WAYLAND_DISPLAY"], " ".join(cmd)), flush=True)
+        return 0, ""
+    try:
+        r = subprocess.run(full, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CMD_S, env=env)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, str(e)
+    return r.returncode, (r.stderr or r.stdout).strip()[:120]
+
+
+# ---- input ---------------------------------------------------------------------------------------------------------
+def bits(path):
+    v = 0
+    for w in (rd(path, "") or "").split():
+        try:
+            v = (v << LONG_BITS) | int(w, 16)
+        except ValueError:
+            return 0
+    return v
+
+
+def input_nodes():
+    """every evdev node that can report a key / button, a touch / pointer or a switch"""
+    if INPUT_DEV:
+        return [INPUT_DEV]
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(INPUT_SYS) if n.startswith("event"))
+    except OSError:
+        return out
+    for n in names:
+        ev = bits(INPUT_SYS + "/" + n + "/device/capabilities/ev")
+        if ev & ((1 << EV_KEY) | (1 << EV_ABS) | (1 << EV_REL) | (1 << EV_SW)):
+            out.append(os.path.join(INPUT, n))
+    return out
+
+
+class Inputs:
+    def __init__(self):
+        self.fds, self.buf, self.scan_at = {}, {}, -1e9
+
+    def open(self, now):
+        if now - self.scan_at < RESCAN_S and self.fds:
+            return
+        self.scan_at = now
+        have = set(self.fds.values())
+        for p in input_nodes():
+            if p in have:
+                continue
+            try:
+                fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)   # read only, no EVIOCGRAB
+            except OSError:
+                continue
+            self.fds[fd], self.buf[fd] = p, b""
+
+    def close(self):
+        for fd in list(self.fds):
+            self.drop(fd)
+
+    def drop(self, fd):
+        self.fds.pop(fd, None)
+        self.buf.pop(fd, None)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def drain(self, fd):
+        """True when the node delivered a real input event (not only SYN / MSC)"""
+        hit = False
+        while fd in self.fds:
+            try:
+                data = os.read(fd, EV_SIZE * 64)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.drop(fd)
+                break
+            if not data:
+                self.drop(fd)
+                break
+            b = self.buf[fd] + data
+            n = len(b) // EV_SIZE * EV_SIZE
+            self.buf[fd] = b[n:]
+            for i in range(0, n, EV_SIZE):
+                t = struct.unpack_from(EV_FMT, b, i)[2]
+                if t in (EV_KEY, EV_REL, EV_ABS, EV_SW):
+                    hit = True
+        return hit
+
+
+# ---- the state machine ---------------------------------------------------------------------------------------------
+class Idle:
+    """stage 0 = on, 1 = dimmed, 2 = panel off (by us)"""
+
+    def __init__(self):
+        self.mode, self.uid = None, None
+        self.stage, self.idle_since, self.level, self.method = 0, 0.0, None, None
+        self.enforce_until, self.target, self.recheck = 0.0, None, []
+        self.block_said, self.block_at, self.susp_retry = None, -1e9, 0.0
+        self.sample, self.sample_since = None, None
+        self.off_now = False
+        self.last_kind = None      # the last seat state that was "greeter" or "user"
+
+    # -- transitions
+    def enter_greeter(self, now, uid, why):
+        self.mode, self.uid = "greeter", uid
+        self.stage, self.idle_since, self.level, self.method = 0, now, None, None
+        d = backlight()
+        self.target = user_level(d)[0] if d else None
+        self.enforce_until = now + fnum(conf(), "ENFORCE_START_S")
+        log("iceland-greeter-idle: login screen (%s): dim at %s s, panel off at %s s, suspend on battery at %s s; "
+            "start brightness %s (%s)" % (why, conf()["DIM_S"], conf()["OFF_S"], conf()["SUSPEND_S"],
+                                          self.target, user_level(d)[1] if d else "no backlight"))
+        self.enforce(now)
+
+    def leave_greeter(self, why):
+        if self.stage:
+            self.wake("the login screen ended", quiet=True)
+        log("iceland-greeter-idle: %s: idle handling off" % why)
+        self.mode = None
+
+    def enforce(self, now):
+        """the greeter's first seconds: a backlight above the user's level is set to it"""
+        d = backlight()
+        if d is None or self.target is None or now > self.enforce_until or self.stage:
+            return
+        b = bl_get(d)
+        if b is not None and b > self.target:
+            if wr(d + "/brightness", self.target):
+                log("iceland-greeter-idle: login screen brightness %d -> %d (the user's level)" % (b, self.target))
+
+    # -- actions
+    def dim(self):
+        d = backlight()
+        if d is None:
+            self.stage = 1
+            return
+        b = bl_get(d)
+        self.level = b if b else self.level
+        if b and b > 1:
+            to = max(1, round(b * fnum(conf(), "DIM_PERCENT") / 100.0))
+            wr(d + "/brightness", to)
+            log("iceland-greeter-idle: no input for %s s: dimmed %d -> %d" % (conf()["DIM_S"], b, to), syslog.LOG_INFO)
+        self.stage = 1
+
+    def off(self, why):
+        d = backlight()
+        if self.stage == 0 and d is not None:
+            self.level = bl_get(d) or self.level
+        m = conf()["PANEL_METHOD"]
+        done, how = False, ""
+        if m in ("auto", "dpms") and self.uid is not None:
+            rc, out = as_user(self.uid, ["kscreen-doctor", "--dpms", "off"])
+            if rc == 0:
+                for _ in range(10):
+                    if DRY or dsi_off() is True:
+                        done = True
+                        break
+                    time.sleep(0.2)
+            how = "KWin DPMS off" if done else "KWin DPMS off did not take (%s)" % (out or rc)
+            if done:
+                self.method = "dpms"
+        if not done and m in ("auto", "blpower") and d is not None:
+            done = wr(d + "/bl_power", BL_OFF)
+            how = (how + "; " if how else "") + ("bl_power %s" % BL_OFF if done else "bl_power write failed")
+            if done:
+                self.method = "blpower"
+        self.stage = 2
+        log("iceland-greeter-idle: %s: panel off (%s)" % (why, how), syslog.LOG_INFO)
+
+    def wake(self, why, quiet=False):
+        d = backlight()
+        if self.method == "dpms" and self.uid is not None:
+            as_user(self.uid, ["kscreen-doctor", "--dpms", "on"])
+        if d is not None and (self.method == "blpower" or (bl_get(d, "bl_power") or 0) != 0):
+            wr(d + "/bl_power", "0")
+        if d is not None and self.level:
+            wr(d + "/brightness", self.level)
+            # KWin may put its own value back when its output comes on again: look twice more
+            self.recheck = [time.monotonic() + 1.0, time.monotonic() + 3.0]
+        if not quiet:
+            log("iceland-greeter-idle: %s: panel on, brightness %s" % (why, self.level), syslog.LOG_INFO)
+        self.stage, self.method = 0, None
+
+    def do_recheck(self, now):
+        d = backlight()
+        due = [t for t in self.recheck if t <= now]
+        if not due or d is None or not self.level:
+            return
+        self.recheck = [t for t in self.recheck if t > now]
+        b = bl_get(d)
+        if self.stage == 0 and b is not None and b != self.level and b == bl_get(d, "max_brightness"):
+            wr(d + "/brightness", self.level)
+
+    def activity(self, now, why="input"):
+        if self.stage:
+            self.wake(why)
+        self.idle_since = now
+
+    def suspend(self, now):
+        if on_external_power():
+            return "on external power"
+        who = blocked("sleep", inhibitors())
+        if who:
+            return "sleep blocked by %s" % ", ".join(sorted(set(who)))[:120]
+        log("iceland-greeter-idle: no input for %s s on battery: suspend" % conf()["SUSPEND_S"])
+        if DRY:
+            print("DRYRUN: systemctl suspend", flush=True)
+            rc = 0
+        else:
+            try:
+                rc = subprocess.call(["systemctl", "suspend"], stdin=subprocess.DEVNULL, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                rc = None
+        if rc != 0:
+            log("iceland-greeter-idle: systemctl suspend refused (%s): again in 60 s" % rc, syslog.LOG_WARNING)
+            self.susp_retry = now + 60
+            return "refused"
+        # systemctl returns at once; the next suspend counts from the resume (the clock jump below), or from now
+        self.idle_since = time.monotonic() - fnum(conf(), "OFF_S")
+        return None
+
+    def step(self, now):
+        """the greeter's timers; returns the seconds until the next deadline"""
+        c = conf()
+        dim_s, off_s, susp_s = fnum(c, "DIM_S"), fnum(c, "OFF_S"), fnum(c, "SUSPEND_S")
+        if self.off_now:
+            self.off_now = False
+            if self.stage < 2:
+                self.off("power key (iceland-battery-guard)")
+        self.enforce(now)
+        self.do_recheck(now)
+        idle = now - self.idle_since
+        nxt = {0: dim_s, 1: off_s, 2: susp_s}[self.stage]
+        if idle >= nxt and now >= self.block_at + 30:
+            inh = inhibitors()
+            who = blocked("idle", inh)
+            if who:
+                self.block_at = now
+                s = ", ".join(sorted(set(who)))[:120]
+                if s != self.block_said:
+                    self.block_said = s
+                    log("iceland-greeter-idle: idle blocked by %s: no dim / off / suspend" % s)
+                return 30.0
+            self.block_said = None
+            if self.stage == 0:
+                self.dim()
+            elif self.stage == 1:
+                self.off("no input for %s s" % c["OFF_S"])
+            elif now >= self.susp_retry:
+                r = self.suspend(now)
+                if r and r != "refused":
+                    if r != self.block_said:
+                        log("iceland-greeter-idle: no suspend: %s" % r, syslog.LOG_INFO)
+                        self.block_said = r
+                    self.block_at = now
+                    return 30.0
+            idle = now - self.idle_since
+            nxt = {0: dim_s, 1: off_s, 2: susp_s}[self.stage]
+        wait = max(0.05, nxt - idle) if idle < nxt else 30.0
+        if self.recheck:
+            wait = min(wait, max(0.05, min(self.recheck) - now))
+        if now < self.enforce_until:
+            wait = min(wait, 1.0)
+        return wait
+
+    def user_sample(self, now):
+        """with a user session: keep the user's level once it held STABLE_S with the panel on"""
+        d = backlight()
+        if d is None:
+            return
+        b = bl_get(d)
+        if not b or not panel_lit(d):
+            self.sample, self.sample_since = None, None
+            return
+        if b != self.sample:
+            self.sample, self.sample_since = b, now
+            return
+        if now - self.sample_since >= fnum(conf(), "STABLE_S"):
+            try:
+                old = int(rd(STATE + "/user-brightness", ""))
+            except (TypeError, ValueError):
+                old = None
+            if old != b and save_user_level(b):
+                log("iceland-greeter-idle: the user's brightness is %d (kept for the login screen)" % b, syslog.LOG_INFO)
+
+    def at_stop(self):
+        """service stop on the greeter (shutdown): the user's level back before systemd-backlight saves it. The
+        greeter may already be gone (the display manager stops first): the last seat state that was a greeter or a
+        user session decides"""
+        if self.last_kind != "greeter":
+            return
+        d = backlight()
+        if d is None:
+            return
+        if self.method == "blpower" or (bl_get(d, "bl_power") or 0) != 0:
+            wr(d + "/bl_power", "0")
+        t = user_level(d)[0]
+        wr(d + "/brightness", t)
+        log("iceland-greeter-idle: stopping on the login screen: brightness %d (the user's level) for "
+            "systemd-backlight to save" % t)
+
+
+def run():
+    syslog.openlog("iceland-greeter-idle", 0, syslog.LOG_DAEMON)
+    if conf()["ENABLE"] == "no":
+        log("iceland-greeter-idle: ENABLE=no in %s: nothing to do" % CONF)
+        return 0
+    rfd, wfd = os.pipe()
+    os.set_blocking(rfd, False); os.set_blocking(wfd, False)
+    signal.set_wakeup_fd(wfd)
+    g, inp, stop = Idle(), Inputs(), []
+    signal.signal(signal.SIGUSR1, lambda *a: setattr(g, "off_now", True))
+    signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *a: stop.append(1))
+    off = None
+    next_seat = 0.0
+    max_s = float(E("ICELAND_GI_MAX_S", "0"))                 # tests: end after this many seconds
+    t0 = time.monotonic()
+    log("iceland-greeter-idle: started (settings %s)" % CONF, syslog.LOG_INFO)
+    while not stop:
+        now = time.monotonic()
+        if max_s and now - t0 >= max_s:
+            break
+        if now >= next_seat:
+            mode, uid, why = seat_state()
+            if mode in ("greeter", "user"):
+                g.last_kind = mode
+            if mode == "greeter" and g.mode != "greeter":
+                g.enter_greeter(now, uid, why)
+            elif mode != "greeter" and g.mode == "greeter":
+                g.leave_greeter(why)
+                inp.close()
+            next_seat = now + fnum(conf(), "SESSION_POLL_S" if g.mode == "greeter" else "USER_POLL_S")
+            if mode == "user":
+                g.user_sample(now)
+        if g.mode == "greeter":
+            inp.open(now)
+            wait = min(g.step(now), max(0.05, next_seat - now))
+        else:
+            g.off_now = False
+            wait = max(0.05, next_seat - now)
+        try:
+            r = select.select(list(inp.fds) + [rfd], [], [], wait)[0]
+        except InterruptedError:
+            r = []
+        if rfd in r:
+            try:
+                while os.read(rfd, 64):
+                    pass
+            except BlockingIOError:
+                pass
+        now = time.monotonic()
+        boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+        jumped = off is not None and (boot - now) - off > 1.0
+        off = boot - now
+        if g.mode == "greeter":
+            hit = False
+            for fd in r:
+                if fd != rfd and inp.drain(fd):
+                    hit = True
+            if hit:
+                g.activity(now)
+            elif jumped:
+                # a resume without input yet: the panel state is the hardware's; the next suspend counts from here
+                g.idle_since = now - (fnum(conf(), "OFF_S") if g.stage == 2 else 0)
+    g.at_stop()
+    inp.close()
+    return 0
+
+
+def status():
+    mode, uid, why = seat_state()
+    d = backlight()
+    print("seat0: %s (%s)" % (mode, why))
+    if d:
+        print("backlight %s: brightness %s of %s, bl_power %s; user level %s (%s)" % (
+            os.path.basename(d), bl_get(d), bl_get(d, "max_brightness"), bl_get(d, "bl_power"), *user_level(d)))
+    print("DSI dpms off: %s; external power: %s" % (dsi_off(), on_external_power()))
+    inh = inhibitors()
+    print("blocks: idle %s, sleep %s" % (blocked("idle", inh) or "none", blocked("sleep", inh) or "none"))
+    print("settings: %s" % " ".join("%s=%s" % kv for kv in sorted(conf().items())))
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        sys.exit(run())
+    if cmd == "status":
+        sys.exit(status())
+    print("usage: iceland-greeter-idle [run|status]", file=sys.stderr)
+    sys.exit(2)

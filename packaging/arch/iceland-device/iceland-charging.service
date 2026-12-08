@@ -3,11 +3,16 @@
 # that is a new cable power-on: the inhibitor lock below hands the key (and the cover) to the watcher, which starts
 # the desktop instead. If the watcher fails for good, OnFailure starts the desktop: the boot then ends as before
 # 0.28-12. ExecStopPost always lights the panel again (the handover to the desktop stops this service first).
+# 0.28.53-29: logind ignores a short press (HandlePowerKey=ignore) but powers off at a 5 s hold; the lock below keeps
+# that hold the watcher's as well (held 2 s = the desktop), and a short press toggles the battery screen.
 [Unit]
-Description=OnePlus Pad 4: charging mode (panel off, power key -> desktop, cable out -> power off)
+Description=OnePlus Pad 4: charging mode (battery screen, power key held -> desktop, cable out -> power off)
 Documentation=file:///usr/libexec/iceland/iceland-charging
 After=systemd-logind.service iceland-battery-guard.service
 Before=display-manager.service
+# 0.28.53-23: no login prompt / text console in the charging mode (the desktop's isolate starts getty again)
+Conflicts=getty@tty1.service
+After=getty@tty1.service
 StartLimitIntervalSec=120
 StartLimitBurst=3
 OnFailure=graphical.target

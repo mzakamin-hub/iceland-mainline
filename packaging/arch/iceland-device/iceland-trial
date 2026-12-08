@@ -15,6 +15,11 @@
 R=${ICELAND_ROOT:-}
 EDITENV=${ICELAND_EDITENV:-grub2-editenv}
 S=$R/var/lib/iceland/trial
+# 0.28.53-28: on Arch (iceland-coexist layout) the boot entries, the default (saved_entry) and the one-shot
+# (next_entry) belong to iceland-coexist / iceland-oneshot. This Fedora-era trial logic must never write grubenv
+# there (it only failed silently before: no grub2-editenv on Arch; a grub-editenv stand-in would have reset the
+# default or cleared a one-shot).
+if [ -e "$R/etc/arch-release" ]; then echo "iceland-trial: Arch / iceland-coexist layout: not used (${1:-})"; exit 0; fi
 mkdir -p "$S"
 log() { echo "iceland-trial: $*"; logger -t iceland-trial "$*" 2>/dev/null || :; echo "$(date -u +%FT%TZ) $*" >> "$S/log"; }
 # the entry of the running kernel, whatever token it was written with (the image's entries carry the build's

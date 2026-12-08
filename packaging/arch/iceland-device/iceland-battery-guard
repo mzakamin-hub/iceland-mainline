@@ -75,6 +75,19 @@
 #              logged-in user of another uid, i.e. always); a refused suspend: lock + blank. POWER_KEY_SUSPEND=0:
 #              nothing without a charger. A user who sets power-button-action to something else in Settings gets
 #              GNOME acting on the key as well: the action's journal line says so (gsettings as the session user).
+#  The power key everywhere (0.28.53-29, owner 28 Nov 2026: with the charger in, a short press on the login screen
+#              powered the tablet off - logind's default HandlePowerKey=poweroff, no powerdevil on the greeter - and the
+#              PMIC powered it straight back on into the charging mode): logind now IGNORES a short press
+#              (logind.conf.d/60-iceland.conf HandlePowerKey=ignore) and powers off at a 5 s hold
+#              (HandlePowerKeyLongPress=poweroff). This guard is the short press's only handler in the desktop AND on
+#              the login screen: charger in -> lock + blank (desktop) or the panel off through iceland-greeter-idle
+#              (iceland-device-kde; SIGUSR1) on the greeter; no charger -> suspend (both). In the charging mode
+#              (/run/iceland/charging-mode) the guard does nothing: iceland-charging owns the key there (short press:
+#              battery screen on / off; held 2 s: the desktop). A hold of LONG_PRESS_S (5 s) while another program's
+#              block on handle-power-key is in force (powerdevil in a Plasma session; it holds that block always, so
+#              logind's long press never acts there) powers off ("systemctl poweroff"; POWER_KEY_LONG=0: never); with no
+#              such block (the greeter) logind's own long press does it and the guard does nothing; the charging mode's
+#              own block (iceland-charging) never counts. The release of a long press does nothing.
 #  OURS (not stock values): the input-current check: three readings in a row with the
 #  measured input current more than 15 % + 50 mA above the limit the firmware reports -> stop charging until the
 #  charger is unplugged (before patch 0053 the tablet drew 1.2-1.9 A from a PC port); a status line in the journal
@@ -229,11 +242,16 @@ SS_FDO = ["--dest", "org.freedesktop.ScreenSaver", "--object-path", "/org/freede
 KDE_OFF = ["--dest", "org.kde.kglobalaccel", "--object-path", "/component/org_kde_powerdevil", "--method",
            "org.kde.kglobalaccel.Component.invokeShortcut", "Turn Off Screen"]
 # 0.28-14: the power key always (header "The power key always")
+CHGMODE_MARK = os.environ.get("ICELAND_CHGMODE_MARK", "/run/iceland/charging-mode")   # 0.28.53-25: KEEP_AWAKE=auto
 DRM = os.environ.get("ICELAND_DRM", "/sys/class/drm")                    # read only: the DSI connector's dpms
 BACKLIGHT = os.environ.get("ICELAND_BACKLIGHT", "/sys/class/backlight")  # read only: bl_power
 PWRKEY_SAMPLE_S = 2.0                     # OURS: the watcher looks at the suspend clock this often (select time-out)
 PWRKEY_RESUME_S = 3.0                     # OURS: a press this soon after a resume woke the tablet: nothing
 PWRKEY_JUMP_S = 1.0                       # CLOCK_BOOTTIME - CLOCK_MONOTONIC grew by more: the system was suspended
+# 0.28.53-29 (header "The power key everywhere")
+LONG_PRESS_S = float(os.environ.get("ICELAND_LONG_PRESS_S", "5"))   # logind's long press (LONG_PRESS_DURATION 5 s)
+GREETER_IDLE = "iceland-greeter-idle.service"   # iceland-device-kde: the login screen's idle helper (SIGUSR1 = panel off)
+KEY_BLOCK_IGNORE = ("iceland-charging", "iceland-battery-guard")    # blocks on handle-power-key that never count
 GSD_POWER = ["org.gnome.settings-daemon.plugins.power", "power-button-action"]
 PRE_BLANK = "iceland-battery-guard: power key with a charger in (sleep blocked): "
 PRE_SUSPEND = "iceland-battery-guard: power key without a charger: "
@@ -552,7 +570,11 @@ class Guard:
     def keep_awake(self, on, quiet=False):
         """stock keeps the kernel awake while a charger is in; here: a logind block on sleep, and on the lid switch
         unless logind only locks the session when the cover closes with a charger in (awake_what)"""
-        if on and conf().get("KEEP_AWAKE", "1") == "0":
+        k = conf().get("KEEP_AWAKE", "1")
+        # 0.28.53-25: KEEP_AWAKE=auto = stock's block in the normal system; in the charging mode (iceland-charging's
+        # mark /run/iceland/charging-mode) sleep is left to iceland-charging, which suspends only under its own rules
+        # (cool battery and connector, fresh readings, charging, no SuperVOOC session; an RTC wake every 10 min)
+        if on and (k == "0" or (k == "auto" and os.path.exists(CHGMODE_MARK))):
             on = False
         if self.awake is not None and self.awake is not True and self.awake.poll() is not None:
             self.awake = None      # the child is gone (logind restarted?)
@@ -673,6 +695,9 @@ class Guard:
         log("iceland-battery-guard: the power key without a charger: %s" % (
             "nothing (POWER_KEY_SUSPEND=0; GNOME's power-button-action decides)" if conf().get("POWER_KEY_SUSPEND", "1") == "0"
             else "suspends (POWER_KEY_SUSPEND=1; another program's sleep block: lock and blank)"), syslog.LOG_NOTICE)
+        log("iceland-battery-guard: the power key held %.0f s: %s; in the charging mode the key is iceland-charging's" % (
+            LONG_PRESS_S, "logind's long press only (POWER_KEY_LONG=0)" if conf().get("POWER_KEY_LONG", "1") == "0" else
+            "power off (logind's long press; the guard's while another program blocks handle-power-key)"), syslog.LOG_NOTICE)
         log("iceland-battery-guard: bypass charging %s (requests in %s)" % (
             "off (BYPASS=0)" if conf().get("BYPASS", "1") == "0" else "allowed", BYPASS_REQ), syslog.LOG_NOTICE)
         return missing
@@ -1193,9 +1218,17 @@ def clocks():
     """(CLOCK_BOOTTIME, CLOCK_MONOTONIC): their difference grows by the time spent suspended"""
     return time.clock_gettime(time.CLOCK_BOOTTIME), time.monotonic()
 
-def other_blocks():
+def other_blocks(kind="sleep", skip=("iceland-battery-guard",)):
     """0.28-14: the block inhibitors on sleep of other programs (logind's ListInhibitors), ["who (why)", ...];
-    None when logind can't be asked"""
+    None when logind can't be asked. 0.28.53-29: kind "handle-power-key" (the long press), skip = whose never count"""
+    fake = os.environ.get("ICELAND_INHIBITORS")      # tests: JSON [[what, who, why, mode], ...]
+    if fake is not None:
+        try:
+            data = json.loads(fake)
+        except ValueError:
+            return None
+        return ["%s (%s)" % (i[1], str(i[2])[:60]) for i in data
+                if i[3] == "block" and kind in str(i[0]).split(":") and i[1] not in skip]
     try:
         r = subprocess.run(["busctl", "--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
                             "org.freedesktop.login1.Manager", "ListInhibitors"], stdin=subprocess.DEVNULL,
@@ -1211,7 +1244,7 @@ def other_blocks():
             what, who, why, mode = item[0], item[1], item[2], item[3]
         except (IndexError, TypeError):
             continue
-        if mode == "block" and "sleep" in str(what).split(":") and who != "iceland-battery-guard":
+        if mode == "block" and kind in str(what).split(":") and who not in skip:
             out.append("%s (%s)" % (who, str(why)[:60]))
     return out
 
@@ -1232,6 +1265,8 @@ class PowerKey:
         self.said = None           # the node list last logged
         self.off = None            # CLOCK_BOOTTIME - CLOCK_MONOTONIC last seen
         self.resumed = None        # when a resume was noticed (monotonic)
+        self.down_at = None        # 0.28.53-29: when the press in progress began (monotonic)
+        self.long_kind = None      # ... and whether its hold of LONG_PRESS_S may power off ("poweroff" / None)
 
     def enabled(self):
         return conf().get("POWER_KEY_BLANK", "1") != "0"
@@ -1255,8 +1290,14 @@ class PowerKey:
         self.off = off
         return self.resumed is not None and mono - self.resumed < PWRKEY_RESUME_S
 
+    def charging_mode(self):
+        """0.28.53-29: iceland-charging runs (its mark): the key is its own there"""
+        return os.path.exists(CHGMODE_MARK)
+
     def press_kind(self):
         """what a press beginning now does at its release"""
+        if self.charging_mode():
+            return None            # 0.28.53-29: iceland-charging: battery screen on / off, hold = the desktop
         if self.blocking():
             return "blank" if self.enabled() else None
         return "suspend" if self.suspend_enabled() else None
@@ -1266,14 +1307,19 @@ class PowerKey:
         that began with something to do. Auto-repeat (2) is ignored, a press counts once, SYN_DROPPED forgets the
         press in progress, and actions are at least PWRKEY_GAP_S apart"""
         if etype == EV_SYN and code == SYN_DROPPED:
-            self.down, self.kind = False, None
+            self.down, self.kind, self.down_at, self.long_kind = False, None, None, None
             return False
         if etype != EV_KEY or code != KEY_POWER or value == 2:
             return False
         if value == 1:
             if not self.down:
                 self.down = True
+                self.down_at = time.monotonic()
+                # 0.28.53-29: the hold (LONG_PRESS_S) may power off, never in the charging mode
+                self.long_kind = None if self.charging_mode() or conf().get("POWER_KEY_LONG", "1") == "0" else "poweroff"
                 self.kind = self.press_kind()
+                if self.kind is None and self.charging_mode():
+                    log("iceland-battery-guard: power key in the charging mode: left to iceland-charging", syslog.LOG_INFO)
                 self.screen_off = self.kind is not None and panel_state() == "off"
                 if self.kind is not None and self.just_resumed():
                     log("iceland-battery-guard: power key: a press right after a resume (it woke the tablet): nothing",
@@ -1284,11 +1330,62 @@ class PowerKey:
             return False
         kind, self.down, self.kind = self.kind, False, None
         now = time.monotonic()
+        held = now - self.down_at if self.down_at is not None else 0.0
+        self.down_at, self.long_kind = None, None
+        if held >= LONG_PRESS_S:
+            return False           # 0.28.53-29: a long press: its action (if any) was at LONG_PRESS_S, none at the release
         if kind is None or (self.last is not None and now - self.last < PWRKEY_GAP_S):
             return False
         self.last = now
         self.pending = (kind, self.screen_off)
         return True
+
+    def long_wait(self, now):
+        """0.28.53-29: seconds until the press in progress becomes a long press (None: no long action pending)"""
+        if not self.down or self.long_kind is None or self.down_at is None:
+            return None
+        return max(0.0, self.down_at + LONG_PRESS_S - now)
+
+    def long_due(self, now):
+        """True once when the press in progress has been held LONG_PRESS_S and its hold may power off"""
+        w = self.long_wait(now)
+        if w is None or w > 0:
+            return False
+        self.long_kind = None
+        return True
+
+    def act_long(self):
+        """0.28.53-29: the hold of LONG_PRESS_S. logind powers off by itself unless another program blocks
+        handle-power-key (powerdevil in a Plasma session): then the guard does. Returns what was done (tests)"""
+        if self.charging_mode():
+            log("iceland-battery-guard: power key held %.0f s in the charging mode: nothing (iceland-charging)" %
+                LONG_PRESS_S, syslog.LOG_INFO)
+            return "charging-mode"
+        who = other_blocks("handle-power-key", KEY_BLOCK_IGNORE)
+        if who is None:
+            log("iceland-battery-guard: power key held %.0f s: logind's inhibitor list can't be read: left to logind"
+                % LONG_PRESS_S)
+            return "unknown"
+        if not who:
+            log("iceland-battery-guard: power key held %.0f s: logind powers off (HandlePowerKeyLongPress)" %
+                LONG_PRESS_S, syslog.LOG_NOTICE)
+            return "logind"
+        log("iceland-battery-guard: power key held %.0f s, logind's long press blocked by %s: power off (systemctl "
+            "poweroff; POWER_KEY_LONG=0 turns this off)" % (LONG_PRESS_S, ", ".join(who)), syslog.LOG_NOTICE)
+        rc, _ = pk_cmd(["systemctl", "poweroff"]) if not DRYRUN else (run(["systemctl", "poweroff"]), "")
+        return "poweroff" if rc == 0 else "poweroff-failed"
+
+    def greeter_off(self):
+        """0.28.53-29: no user session on seat0: ask the login screen's idle helper (iceland-device-kde) to turn the
+        panel off now; True when it was asked"""
+        if DRYRUN:
+            run(["systemctl", "kill", "--kill-whom=main", "-s", "SIGUSR1", GREETER_IDLE])
+            return True
+        rc, _ = pk_cmd(["systemctl", "is-active", "--quiet", GREETER_IDLE])
+        if rc != 0:
+            return False
+        rc, _ = pk_cmd(["systemctl", "kill", "--kill-whom=main", "-s", "SIGUSR1", GREETER_IDLE])
+        return rc == 0
 
     def gnome_note(self, user):
         """0.28-14: "" when GNOME's power-button-action is 'nothing' for the session's user (the package's default)
@@ -1377,6 +1474,10 @@ class PowerKey:
     def blank(self, pre, s, why, note=""):
         """lock + blank seat0's active graphical session s (from active_session(); None: why); one log line"""
         if s is None:
+            if self.greeter_off():  # 0.28.53-29: the login screen: its panel off (iceland-greeter-idle)
+                log(pre + "no user session (%s): the login screen's panel off (%s, SIGUSR1)%s" % (why, GREETER_IDLE, note),
+                    syslog.LOG_NOTICE)
+                return "greeter-off"
             log(pre + "nothing locked (%s)%s" % (why, note), syslog.LOG_NOTICE)
             return "none"
         sid, uid, gid, name, home = s
@@ -1466,7 +1567,8 @@ class PowerKey:
                 if not self.fds:
                     time.sleep(PWRKEY_RESCAN_S)
                     continue
-                r = select.select(list(self.fds), [], [], PWRKEY_SAMPLE_S)[0]
+                lw = self.long_wait(time.monotonic())   # 0.28.53-29: wake at the long press while the key is held
+                r = select.select(list(self.fds), [], [], PWRKEY_SAMPLE_S if lw is None else min(PWRKEY_SAMPLE_S, lw))[0]
                 self.just_resumed()    # 0.28-14: notice a resume (the clocks) even without a key event
                 due = False
                 for fd in r:
@@ -1474,6 +1576,8 @@ class PowerKey:
                         due = True
                 if due:
                     self.act(*self.pending)
+                if self.long_due(time.monotonic()):
+                    self.act_long()
             except Exception as e:     # OURS: the watcher never takes the guard down; it tries again later
                 log("iceland-battery-guard: power key watcher: %s: %s (again in %d s)" % (type(e).__name__, e,
                                                                                          PWRKEY_RESCAN_S))

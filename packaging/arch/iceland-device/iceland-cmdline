@@ -102,6 +102,9 @@ R=${ICELAND_ROOT:-}
 ARGS="clk_ignore_unused pd_ignore_unused regulator_ignore_unused"
 IDLE_GOV=teo; RCU_LAZY=1; GPU_FW=vendor533; GPU_PREEMPT=auto; MEM_SLEEP=s2idle
 IDLE_RR=30; BW_FLOOR=0; CLX=1; CLX_TZ=1; SPLASH=keep; PSEUDO_NMI=0; GLITCH=1; WIFI_REGDOM=auto
+# 0.28.53-23: PD_STOCK=keep (default): qcom_battmgr.pd_stock_request not managed; 1: added (the stock-style USB-PD
+# 9 V request, owner's rule: up to ~20 W, no 12 V; a TEST setting, pd9v-test); 0: removed
+PD_STOCK=keep
 GPU_AB_VOTE=1; GMU_HFI_FIX=1
 FW=/usr/lib/firmware
 # 0.28-40: the glitch-hunt display options (their values = the q90p+ kernel defaults)
@@ -125,6 +128,7 @@ if [ -r "$R/etc/iceland/boot.conf" ]; then
 	v=$(sed -n 's/^SPLASH=\([a-z0-9]*\)[[:space:]]*$/\1/p' "$R/etc/iceland/boot.conf" | tail -n 1); case "$v" in 1|0|keep) SPLASH=$v ;; esac
 	v=$(sed -n 's/^CLX_TZ=\([a-z0-9]*\)[[:space:]]*$/\1/p' "$R/etc/iceland/boot.conf" | tail -n 1); case "$v" in 1|0|keep) CLX_TZ=$v ;; esac
 	v=$(sed -n 's/^PSEUDO_NMI=\([a-z0-9]*\)[[:space:]]*$/\1/p' "$R/etc/iceland/boot.conf" | tail -n 1); case "$v" in 1|0|keep) PSEUDO_NMI=$v ;; esac
+	v=$(sed -n 's/^PD_STOCK=\([a-z0-9]*\)[[:space:]]*$/\1/p' "$R/etc/iceland/boot.conf" | tail -n 1); case "$v" in 1|0|keep) PD_STOCK=$v ;; esac
 	v=$(sed -n 's/^GLITCH=\([a-z0-9]*\)[[:space:]]*$/\1/p' "$R/etc/iceland/boot.conf" | tail -n 1); case "$v" in 1|keep) GLITCH=$v ;; esac
 	v=$(sed -n 's/^WIFI_REGDOM=\([A-Za-z0-9]*\)[[:space:]]*$/\1/p' "$R/etc/iceland/boot.conf" | tail -n 1)
 	case "$v" in auto|keep|0) WIFI_REGDOM=$v ;; [A-Za-z][A-Za-z]) WIFI_REGDOM=$(echo "$v" | tr a-z A-Z) ;; esac
@@ -229,6 +233,8 @@ sets() {
 		if [ $D_MSM = 1 ]; then OFF="$OFF $GLITCH_OPTS"; else ON="$ON $GLITCH_OPTS"; fi
 	fi
 	case "$SPLASH" in 1) ON="$ON rhgb" ;; 0) OFF="$OFF rhgb" ;; esac
+	# 0.28.53-23: the stock-style PD 9 V request (a test switch; keep = not managed)
+	case "$PD_STOCK" in 1) ON="$ON qcom_battmgr.pd_stock_request=1" ;; 0) DROPN="$DROPN qcom_battmgr.pd_stock_request" ;; esac
 	# 0.28-44: the Wi-Fi regulatory country
 	case "$REGDOM" in '') ;; off) DROPN="$DROPN cfg80211.ieee80211_regdom" ;; *) ON="$ON cfg80211.ieee80211_regdom=$REGDOM" ;; esac
 	# 0.28-46: the two GPU switches, only for kernels that know them

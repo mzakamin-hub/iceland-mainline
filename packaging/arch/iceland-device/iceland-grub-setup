@@ -12,6 +12,11 @@
 # ICELAND_ROOT / ICELAND_EDITENV: PC test hooks.
 R=${ICELAND_ROOT:-}
 EDITENV=${ICELAND_EDITENV:-grub2-editenv}
+# 0.28.53-28: on Arch (iceland-coexist layout) the boot entries, the default (saved_entry) and the one-shot
+# (next_entry) belong to iceland-coexist / iceland-oneshot. This Fedora-era GRUB setup must never write grubenv
+# there (it only failed silently before: no grub2-editenv on Arch; a grub-editenv stand-in would have reset the
+# default or cleared a one-shot).
+[ -e "$R/etc/arch-release" ] && { echo "iceland-grub-setup: Arch / iceland-coexist layout: nothing to do (grub.cfg is the Fedora side's)"; exit 0; }
 PER_KERNEL_DT=1; TIMEOUT=3
 [ -r "$R/etc/iceland/boot.conf" ] && . "$R/etc/iceland/boot.conf"
 DT=qcom/kaanapali-oneplus-iceland.dtb

@@ -22,17 +22,54 @@
 # (before hexagonrpcd stops) and reopens them after it; the uinput device and the state stay, so a power-key wake
 # with the cover still closed is no new "close". DEBUG=yes (or --debug) logs field, step, proximity and state every
 # 0.5 s. /etc/iceland/cover-detect.conf (KEY=VALUE) overrides the defaults below; --dry-run: no uinput.
-import os, sys, time, math, json, fcntl, struct, signal, statistics
+#
+# 0.28.53-27 (wf/ssc1127, gains item 14: fewer sensor-hub wakes; docs/SENSOR-SLEEP-PREP-2026-11-27.md). Defaults keep
+# the -26 behaviour except (1); (2) and (3) are switches. 0.28.53-29: (2) GATE is ON by default (chain B 28 Nov, screen
+# off and awake: 4441 -> 426 mW, ADSP wakes 9.65/s -> 0, smp2p 5/s -> 0); GATE=no in cover-detect.conf = the -28
+# behaviour. (3) stays off:
+#  (1) once the hub hall decides (a cover whose magnet reaches the hall: stock's), proximity + magnetometer close:
+#      their samples were ignored from then on anyway (on_mag returned at once), they only woke the hub and us.
+#  (2) GATE=yes: with the panel off and the cover open only the MAGNETOMETER closes (the continuous ~5 Hz stream that
+#      kept the ADSP and its smp2p-sleepstate line busy); proximity (on-change: no samples while nothing moves) and
+#      the hall stay open. The field of the last FAR seconds is kept as the "saved open field". A proximity NEAR edge
+#      while the magnetometer is closed starts a PROBE: the magnetometer reopens for PROBE_S and the usual close rule
+#      runs against the saved open field. No step (a hand, face down on a table): the probe ends, the magnetometer
+#      closes again; at most one probe per PROBE_GAP_S. The saved field also serves a close soon after the panel came
+#      on (the "field before NEAR" window is not full yet). Panel state = the battery guard's rule (DSI connector dpms
+#      Off or a backlight bl_power != 0 = off; nothing readable = on), read every 2 s inside the magnetometer callback
+#      (no extra wake) and every PANEL_POLL_S only while the magnetometer is gated off. Tradeoff (wf/coverwake v2):
+#      a turn of the tablet while the screen is off makes the saved field stale (Earth field up to ~80 uT): a real
+#      close may then be missed (the idle sleep / iceland-resleep still apply) or a turn + a hand read as a close
+#      (screen off anyway). The magnetometer stall timer now runs only while the magnetometer is open.
+#  (3) WAKE_ON_OPEN=yes (wf/coverwake W1 + K1, tablet T5 PASS x2 on 8 Nov): a suspend that starts with the cover
+#      closed keeps proximity + hall open (libssc asks for WAKEUP delivery) and closes only the magnetometer; the
+#      daemon arms the ADSP's SMP2P interrupt as a wake source (WAKE_DEV/power/wakeup = enabled, only for that sleep;
+#      put back at the resume or at exit) so a proximity FAR / hall edge ends the s2idle. After the resume the
+#      magnetometer reopens after 0.2 s and the usual open rule decides; a wake with the cover still closed is a
+#      stray wake for iceland-resleep (no switch input: back to sleep after 30 s). Cover open at the suspend: nothing
+#      armed, every session closed, as before.
+#  Reload without a new lid device: "systemctl reload iceland-cover-detect" (SIGHUP) reads the conf again (all keys
+#  but ENABLE / SOURCE). /run/iceland/cover-detect.conf (test switch, gone at reboot) is read after /etc. SIGUSR1
+#  logs a stats line (sessions, samples, gate / probe / wake counts) for the measurement script.
+import os, sys, glob, time, math, json, fcntl, struct, signal, statistics
 import gi
 gi.require_version("SSC", "2"); gi.require_version("Gio", "2.0")
 from gi.repository import GLib, Gio, SSC
 
-CONF = "/etc/iceland/cover-detect.conf"
-STATE = "/run/iceland/cover-detect.state"
+E = os.environ.get
+CONFS = (E("ICELAND_COVER_CONF", "/etc/iceland/cover-detect.conf"),
+         E("ICELAND_COVER_RUNCONF", "/run/iceland/cover-detect.conf"))
+STATE = E("ICELAND_COVER_STATE", "/run/iceland/cover-detect.state")
+DRM = E("ICELAND_DRM", "/sys/class/drm")                    # read only: the DSI connector's dpms
+BACKLIGHT = E("ICELAND_BACKLIGHT", "/sys/class/backlight")  # read only: bl_power
 DEF = {"ENABLE": "yes",
        "SOURCE": "hall+mag",    # hall | mag | hall+mag  ("mag" = proximity + magnetometer)
        "HALL_INVERT": "no",
        "DEBUG": "no",
+       "GATE": "yes",           # -27 (2): magnetometer only while the panel is on / the cover closed / a probe runs
+                                # (default yes since -29, chain B AW-gate; GATE=no in the conf file: always on)
+       "WAKE_ON_OPEN": "no",    # -27 (3): cover closed at suspend -> proximity + hall kept, ADSP SMP2P wake armed
+       "WAKE_DEV": "/sys/bus/platform/devices/smp2p-adsp",
        "CLOSE_UT": "6",         # field step that confirms a NEAR proximity as a cover (captures: 6-46 uT)
        "CLOSE_MAX_UT": "60",    # a bigger step is a turn of the tablet, not this kind of cover (turns seen: 67-82 uT)
        "OPEN_UT": "8",          # open: field back to within max(this, step / 2) of the field before the close
@@ -41,29 +78,55 @@ DEF = {"ENABLE": "yes",
        "PROX_FAR_OPEN_S": "5",  # proximity FAR held this long = open whatever the field (screen-on blip: 3.4 s)
        "REF_FROM_S": "6.0",     # the field before the close: median of 6.0 .. 2.5 s before the proximity went NEAR
        "REF_TO_S": "2.5",
-       "STALL_S": "10"}         # no magnetometer sample this long while running: reopen the hub sessions
-WORDS = ("ENABLE", "SOURCE", "HALL_INVERT", "DEBUG")
+       "STALL_S": "10",         # no magnetometer sample this long while running: reopen the hub sessions
+       "PANEL_POLL_S": "2",     # GATE: panel re-read period while the magnetometer is gated off
+       "OPEN_GRACE_S": "10",    # GATE: the magnetometer stays on this long after an open (the panel comes on)
+       "PROBE_S": "6",          # GATE: magnetometer on this long after a NEAR edge while it was gated off
+       "PROBE_GAP_S": "10"}     # GATE: at most one probe per this many seconds
+WORDS = ("ENABLE", "SOURCE", "HALL_INVERT", "DEBUG", "GATE", "WAKE_ON_OPEN", "WAKE_DEV")
 DRY = "--dry-run" in sys.argv
+C, F = {}, {}
 
 
 def conf():
     c = dict(DEF)
-    try:
-        for line in open(CONF):
-            line = line.split("#", 1)[0].strip()
-            if "=" in line:
-                k, v = (x.strip() for x in line.split("=", 1))
-                if k in DEF:
-                    c[k] = v.strip('"')
-    except OSError:
-        pass
+    for path in CONFS:
+        try:
+            for line in open(path):
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = (x.strip() for x in line.split("=", 1))
+                    if k in DEF:
+                        c[k] = v.strip('"')
+        except OSError:
+            pass
     return c
 
 
-C = conf()
-F = {k: float(v) for k, v in C.items() if k not in WORDS}
-USE_HALL, USE_MAG = "hall" in C["SOURCE"], "mag" in C["SOURCE"]
-DEBUG = C["DEBUG"] == "yes" or "--debug" in sys.argv
+def load_conf():
+    """(re)read the settings into C / F; a bad number keeps the default"""
+    c = conf()
+    f = {}
+    for k, v in c.items():
+        if k in WORDS:
+            continue
+        try:
+            f[k] = float(v)
+        except ValueError:
+            f[k] = float(DEF[k])
+    C.clear(); C.update(c); F.clear(); F.update(f)
+
+
+load_conf()
+USE_HALL, USE_MAG = "hall" in C["SOURCE"], "mag" in C["SOURCE"]   # fixed for the process life (restart to change)
+
+
+def debug():
+    return C["DEBUG"] == "yes" or "--debug" in sys.argv
+
+
+def gate():
+    return C["GATE"] == "yes"
 
 
 def log(msg):
@@ -80,6 +143,38 @@ def vlen(a):
 
 def vmed(vs):
     return tuple(statistics.median(c) for c in zip(*vs))
+
+
+def rd(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def panel_on():
+    """False when the DSI connector says dpms Off or a backlight has bl_power != 0 (iceland-battery-guard's
+    panel_state()), True when one of them reads and none says off, None when nothing reads"""
+    seen = False
+    for p in glob.glob(DRM + "/card*-DSI-*/dpms"):
+        v = rd(p)
+        if v is not None:
+            seen = True
+            if v.lower() == "off":
+                return False
+    for d in glob.glob(BACKLIGHT + "/*"):
+        v = rd(d + "/bl_power")
+        if v is None:
+            continue
+        try:
+            n = int(v)
+        except ValueError:
+            continue
+        seen = True
+        if n != 0:
+            return False
+    return True if seen else None
 
 
 # ---- uinput SW_LID ----
@@ -118,7 +213,7 @@ class Lid:
 class Detector:
     def __init__(self, lid):
         self.lid = lid
-        self.samples = []                    # (t, (x, y, z)), the last REF_FROM_S + 2 s
+        self.samples = []                    # (t, (x, y, z), near), the last REF_FROM_S + 2 s
         self.mag = self.prox = self.hall = None
         self.hall_works = False              # the hub hall has seen a cover: it alone decides
         self.near, self.near_t = False, time.monotonic()   # proximity state and since when
@@ -127,6 +222,19 @@ class Detector:
         self.last_sample = time.monotonic()
         self.dbg_t = 0.0
         self.step_since = None               # since when the field step has been in the cover band (while NEAR)
+        # -27
+        self.suspended = False               # between PrepareForSleep(true) and the reopen after the resume
+        self.held = False                    # WAKE_ON_OPEN: proximity / hall kept through this suspend
+        p = panel_on()
+        self.panel = True if p is None else p
+        self.panel_t = time.monotonic()      # last panel read
+        self.grace_until = 0.0               # GATE: magnetometer on until then (after an open)
+        self.saved_ref, self.saved_t = None, 0.0   # GATE: the open field kept when the magnetometer was gated off
+        self.probe_until, self.probe_t = 0.0, -1e9  # GATE: probe end, last probe start
+        self.wd_id = self.poll_id = self.timer_id = self.apply_id = 0
+        self.wake_restore = None             # WAKE_ON_OPEN: the WAKE_DEV power/wakeup value to put back
+        self.n = dict(mag=0, prox=0, hall=0, mag_on=0, mag_off=0, probes=0, probe_close=0, saved_close=0,
+                      held_sleeps=0, armed=0)
         self.load()
 
     # -- state across restarts (package update, crash); /run is gone at reboot --
@@ -150,8 +258,23 @@ class Detector:
         except OSError as e:
             log("state not saved: %s" % e)
 
-    # -- hub sessions --
+    # -- which hub sessions should be open now --
+    def want_prox(self):
+        return USE_MAG and not self.hall_works and not self.suspended
+
+    def want_mag(self):
+        if not self.want_prox():
+            return False
+        if not gate() or self.lid.state:
+            return True
+        now = time.monotonic()
+        return self.panel or now < self.grace_until or now < self.probe_until
+
     def start(self):
+        """open the sessions that should be open and close the ones that should not; idempotent; a GLib.Error of
+        an open propagates (main()'s retry with backoff)"""
+        if self.suspended:
+            return
         if USE_HALL and self.hall is None:
             try:
                 h = SSC.SensorHall.new_sync(None)
@@ -162,38 +285,160 @@ class Detector:
                     log("hub hall sensor on")
             except (GLib.Error, AttributeError) as e:
                 log("hall sensor unavailable: %s" % getattr(e, "message", e))
-        if not USE_MAG:
-            return
-        if self.prox is None:
+        if not self.want_mag():
+            self.close_mag("hub hall decides" if self.hall_works else "panel off, cover open")
+        if not self.want_prox():
+            self.close("prox")
+        if self.want_prox() and self.prox is None:
             p = SSC.SensorProximity.new_sync(None); p.connect("measurement", self.on_prox); p.open_sync(None)
             self.prox = p
-        if self.mag is None:
+            self.near_t, self.step_since = time.monotonic(), None   # no decision on a "held" time from before
+            log("proximity on")
+        if self.want_mag() and self.mag is None:
             m = SSC.SensorMagnetometer.new_sync(None); m.connect("measurement", self.on_mag); m.open_sync(None)
             self.mag, self.samples, self.last_sample = m, [], time.monotonic()
-            log("proximity + magnetometer on")
+            self.n["mag_on"] += 1
+            log("magnetometer on (panel %s, cover %s%s)" % ("on" if self.panel else "off",
+                                                            "closed" if self.lid.state else "open",
+                                                            ", probe" if time.monotonic() < self.probe_until else ""))
+        if self.mag is not None and not self.wd_id:
+            self.wd_id = GLib.timeout_add_seconds(2, self.watchdog)
+        self.arm_poll()
+
+    def close(self, attr):
+        s = getattr(self, attr)
+        if s is None:
+            return False
+        try:
+            s.close_sync(None)
+        except GLib.Error:
+            pass
+        setattr(self, attr, None)
+        return True
+
+    def close_mag(self, why):
+        if self.mag is None:
+            return
+        far = [v for t, v, n in self.samples if not n and time.monotonic() - t < 2.0]
+        if len(far) >= 3 and not self.lid.state:
+            self.saved_ref, self.saved_t = vmed(far), time.monotonic()
+        self.close("mag")
+        self.samples, self.step_since = [], None    # no "field before NEAR" from before the gap
+        self.n["mag_off"] += 1
+        log("magnetometer off (%s%s)" % (why, ", open field saved" if self.saved_ref else ""))
 
     def stop(self):
-        for attr in ("hall", "prox", "mag"):
-            s = getattr(self, attr)
-            if s is not None:
-                try:
-                    s.close_sync(None)
-                except GLib.Error:
-                    pass
-                setattr(self, attr, None)
+        for attr in ("hall", "prox"):
+            self.close(attr)
+        self.close_mag("stop")
+
+    def hold_for_sleep(self):
+        """WAKE_ON_OPEN: the cover is closed and a suspend starts: keep the on-change sessions (proximity, hall),
+        close the continuous magnetometer, arm the ADSP SMP2P wake for this sleep"""
+        self.close_mag("suspend, cover closed")
+        self.held = self.prox is not None or self.hall is not None
+        self.n["held_sleeps"] += 1
+        self.arm_wake()
+        log("suspend with the cover closed: proximity %s, hall %s kept as wake sources, %s"
+            % ("on" if self.prox else "-", "on" if self.hall else "-",
+               "SMP2P wake armed" if self.wake_restore is not None else "SMP2P wake already on / not available"))
+
+    def arm_wake(self):
+        path = C["WAKE_DEV"] + "/power/wakeup"
+        v = rd(path)
+        if v == "disabled":
+            try:
+                with open(path, "w") as f:
+                    f.write("enabled")
+                self.wake_restore = "disabled"; self.n["armed"] += 1
+            except OSError as e:
+                log("SMP2P wake not armed: %s" % e)
+
+    def disarm_wake(self):
+        if self.wake_restore is None:
+            return
+        try:
+            with open(C["WAKE_DEV"] + "/power/wakeup", "w") as f:
+                f.write(self.wake_restore)
+        except OSError as e:
+            log("SMP2P wake not put back: %s" % e)
+        self.wake_restore = None
+
+    # -- panel / timers --
+    def panel_check(self):
+        p = panel_on()
+        p = True if p is None else p
+        self.panel_t = time.monotonic()
+        if p != self.panel:
+            self.panel = p
+            log("panel %s" % ("on" if p else "off"))
+            self.apply_later()
+
+    def arm_poll(self):
+        need = gate() and self.want_prox() and self.mag is None and F["PANEL_POLL_S"] > 0
+        if need and not self.poll_id:
+            self.poll_id = GLib.timeout_add(int(max(0.5, F["PANEL_POLL_S"]) * 1000), self.poll)
+        elif not need and self.poll_id:
+            GLib.source_remove(self.poll_id); self.poll_id = 0
+
+    def poll(self):
+        self.panel_check()
+        if self.mag is not None or self.suspended or not gate():
+            self.poll_id = 0
+            return False
+        return True
+
+    def wake_at(self, t):
+        """apply() again at monotonic time t (end of a grace / probe)"""
+        if self.timer_id:
+            GLib.source_remove(self.timer_id)
+        self.timer_id = GLib.timeout_add(max(0, int((t - time.monotonic()) * 1000)) + 50, self.timer_fired)
+
+    def timer_fired(self):
+        self.timer_id = 0
+        self.apply_later()
+        return False
+
+    def apply_later(self):
+        """start() from the main loop, never from inside a sensor's own signal handler"""
+        if not self.apply_id:
+            self.apply_id = GLib.idle_add(self.safe_apply)
+
+    def safe_apply(self):
+        self.apply_id = 0
+        try:
+            self.start()
+        except GLib.Error as e:
+            log("hub session change failed: %s; again in 5 s" % e.message)
+            self.timer_id = self.timer_id or GLib.timeout_add_seconds(5, self.timer_fired)
+        return False
+
+    def stats(self):
+        log("stats: hall %s, proximity %s, magnetometer %s, panel %s, cover %s, gate %s, wake_on_open %s; samples "
+            "mag %d prox %d hall %d; magnetometer on %d off %d; probes %d (closes %d), saved-field closes %d; "
+            "held sleeps %d (armed %d)" % (
+                "on" if self.hall else "off", "on" if self.prox else "off", "on" if self.mag else "off",
+                "on" if self.panel else "off", "closed" if self.lid.state else "open", C["GATE"], C["WAKE_ON_OPEN"],
+                self.n["mag"], self.n["prox"], self.n["hall"], self.n["mag_on"], self.n["mag_off"], self.n["probes"],
+                self.n["probe_close"], self.n["saved_close"], self.n["held_sleeps"], self.n["armed"]))
 
     # -- hub hall --
     def on_hall(self, _s, near, value, msg_id):
+        self.n["hall"] += 1
         closed = bool(near) != (C["HALL_INVERT"] == "yes")
         log("hall: %s (value %g, message %u)" % ("magnet" if closed else "no magnet", value, msg_id))
+        first = closed and not self.hall_works
         if closed:
             self.hall_works = True
         if (closed or self.hall_works) and closed != self.lid.state:
             self.lid.set(closed, "hub hall")
             self.save()
+        if first:
+            self.apply_later()               # -27 (1): the hall decides: proximity + magnetometer off
 
     # -- proximity + magnetometer --
     def on_prox(self, _s, near):
+        self.n["prox"] += 1
         near = bool(near)
         if near == self.near:
             return
@@ -202,18 +447,29 @@ class Detector:
         if near:                              # remember the field before the cover came
             ref = self.window(now, F["REF_TO_S"], F["REF_FROM_S"])
             self.near_ref = vmed(ref) if len(ref) >= 3 else None
-        if DEBUG:
+            if self.near_ref is None and gate() and self.saved_ref is not None and not self.lid.state:
+                self.near_ref = self.saved_ref       # magnetometer gated off / just reopened: the saved open field
+                if self.mag is None and now - self.probe_t >= F["PROBE_GAP_S"]:
+                    self.probe_t, self.probe_until = now, now + F["PROBE_S"]
+                    self.n["probes"] += 1
+                    log("proximity NEAR with the magnetometer off: probe for %g s against the saved open field"
+                        % F["PROBE_S"])
+                    self.apply_later(); self.wake_at(self.probe_until)
+        if debug():
             log("dbg proximity %s, field before %s" % ("NEAR" if near else "FAR",
                                                         "%.0f uT" % vlen(self.near_ref) if near and self.near_ref else "-"))
 
     def window(self, now, a, b):
-        return [v for t, v in self.samples if a <= now - t < b]
+        return [v for t, v, _n in self.samples if a <= now - t < b]
 
     def on_mag(self, _s, x, y, z):
         now = time.monotonic(); self.last_sample = now
-        self.samples.append((now, (x, y, z)))
+        self.n["mag"] += 1
+        self.samples.append((now, (x, y, z), self.near))
         if self.samples and now - self.samples[0][0] > F["REF_FROM_S"] + 2:
             self.samples = [s for s in self.samples if now - s[0] < F["REF_FROM_S"] + 2]
+        if gate() and now - self.panel_t >= 2:
+            self.panel_check()               # the sample woke us anyway
         recent = self.window(now, 0, 0.6)
         if len(recent) < 2 or self.hall_works:
             return
@@ -221,7 +477,7 @@ class Detector:
         held = now - self.near_t
         if not self.lid.state:
             d = vlen(vsub(cur, self.near_ref)) if self.near and self.near_ref else None
-            if DEBUG and now - self.dbg_t >= 0.5:
+            if debug() and now - self.dbg_t >= 0.5:
                 self.dbg_t = now
                 log("dbg open |B| %.0f, step %s, proximity %s %.1f s" % (vlen(cur), "%.0f" % d if d is not None else "-",
                                                                           "NEAR" if self.near else "FAR", held))
@@ -230,14 +486,22 @@ class Detector:
             else:
                 self.step_since = None
             if self.near and held >= F["PROX_CLOSE_S"] and self.step_since and now - self.step_since >= F["PROX_CLOSE_S"]:
+                saved = self.near_ref is self.saved_ref and self.saved_ref is not None
+                probe = now < self.probe_until
                 self.open_ref, self.step = self.near_ref, vsub(cur, self.near_ref)
                 self.step_since = None
-                self.lid.set(True, "proximity NEAR %.1f s, field step %.0f uT" % (held, d))
+                if saved:
+                    self.n["saved_close"] += 1
+                if probe:
+                    self.n["probe_close"] += 1
+                self.probe_until = 0.0
+                self.lid.set(True, "proximity NEAR %.1f s, field step %.0f uT%s" % (
+                    held, d, " (saved open field%s)" % (", probe" if probe else "") if saved else ""))
                 self.save()
         else:
             back = vlen(vsub(cur, self.open_ref)) if self.open_ref else None
             tol = max(F["OPEN_UT"], vlen(self.step) / 2) if self.step else F["OPEN_UT"]
-            if DEBUG and now - self.dbg_t >= 0.5:
+            if debug() and now - self.dbg_t >= 0.5:
                 self.dbg_t = now
                 log("dbg closed |B| %.0f, from open field %s (open below %.0f), proximity %s %.1f s"
                     % (vlen(cur), "%.0f" % back if back is not None else "-", tol, "NEAR" if self.near else "FAR", held))
@@ -250,21 +514,28 @@ class Detector:
         self.lid.set(False, why)
         self.open_ref = self.step = None
         self.save()
+        if gate():
+            self.grace_until = time.monotonic() + F["OPEN_GRACE_S"]
+            self.wake_at(self.grace_until)
 
     def watchdog(self):
-        if self.mag is not None and time.monotonic() - self.last_sample > F["STALL_S"]:
+        if self.mag is None:
+            self.wd_id = 0
+            return False
+        if time.monotonic() - self.last_sample > F["STALL_S"]:
             log("no magnetometer sample for %.0f s: reopening" % (time.monotonic() - self.last_sample))
-            self.stop()
+            self.close_mag("stall")
             try:
                 self.start()
             except GLib.Error as e:
                 log("reopen failed: %s" % e.message)
+                self.apply_later()
         return True
 
 
 def main():
     if C["ENABLE"] != "yes":
-        log("disabled (ENABLE=%s in %s)" % (C["ENABLE"], CONF)); return
+        log("disabled (ENABLE=%s in %s)" % (C["ENABLE"], CONFS[0])); return
     while not os.path.exists("/dev/fastrpc-adsp"):
         time.sleep(2)                          # the sensor hub's node appears when the ADSP is up
     lid = Lid(); det = Detector(lid)
@@ -312,22 +583,54 @@ def main():
     def sleep_cb(_c, _s, _p, _i, _sig, params):
         if params.unpack()[0]:
             cancel_retry()
-            det.stop()
+            det.suspended = True
+            det.arm_poll()
+            if C["WAKE_ON_OPEN"] == "yes" and det.lid.state and not DRY:
+                det.hold_for_sleep()
+            else:
+                det.held = False
+                det.stop()
             if inhibit["fd"] is not None:
                 os.close(inhibit["fd"]); inhibit["fd"] = None
         else:
+            det.disarm_wake()
             take_delay()
-            cancel_retry()                         # after iceland-ssc-resume has started hexagonrpcd again:
-            retry["id"] = GLib.timeout_add_seconds(3, try_start, "resume")
+            cancel_retry()
+            det.panel_check()                  # still "suspended": a panel change opens nothing before the timer
+            # WAKE_ON_OPEN: sessions held through the suspend -> the magnetometer at once (the open is decided
+            # within ~2 s); else after iceland-ssc-resume has started hexagonrpcd again, as before
+            delay = 200 if det.held else 3000
+            det.held = False
+            retry["id"] = GLib.timeout_add(delay, resume_start)
+
+    def resume_start():
+        det.suspended = False
+        return try_start("resume")
     bus.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
                          "/org/freedesktop/login1", None, Gio.DBusSignalFlags.NONE, sleep_cb)
     take_delay()
-    GLib.timeout_add_seconds(2, det.watchdog)
+
+    def reload(*_a):
+        load_conf()
+        log("settings read again: GATE=%s WAKE_ON_OPEN=%s DEBUG=%s (SOURCE / ENABLE need a restart)"
+            % (C["GATE"], C["WAKE_ON_OPEN"], C["DEBUG"]))
+        det.panel_check()
+        det.apply_later()
+        return True
+
+    def stats(*_a):
+        det.stats()
+        return True
     loop = GLib.MainLoop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
-    loop.run()
-    det.stop()                                 # the uinput device goes with the process; state stays in /run
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, reload)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, stats)
+    try:
+        loop.run()
+    finally:
+        det.disarm_wake()
+        det.stop()                             # the uinput device goes with the process; state stays in /run
 
 
 if __name__ == "__main__":

@@ -4,15 +4,18 @@
 #   iceland-snapshot pre [REASON]      before a dnf / GNOME Software transaction (libdnf5 actions plugin)
 #   iceland-snapshot post              after it: refresh the rollback boot entries (kernels may have changed)
 #   iceland-snapshot create [REASON]   by hand
-#   iceland-snapshot list | entries | prune
+#   iceland-snapshot list | entries | prune | newest
+#   iceland-snapshot check NAME        read-only: would a rollback to NAME work (no change)
 #   iceland-snapshot rollback NAME     make snapshot NAME the root from the next boot on (old root kept)
-# Snapshots: read-only, in the top level of the Fedora btrfs as snapshots/root-YYYYmmdd-HHMMSS-REASON, with a
+# Snapshots: read-only, in the btrfs top level (shared by the Fedora and Arch roots) as snapshots/root-YYYYmmdd-HHMMSS-REASON, with a
 # .info file; the newest KEEP (default 3, /etc/iceland/snapshot.conf) are kept. /home and /var are separate
 # subvolumes and are not rolled back; /boot (kernels) is ext4 and not rolled back either: a rollback entry
 # boots the newest kernel whose modules are in that snapshot and whose files are still in /boot.
 # Entry for snapshot N: /boot/loader/entries/iceland-rollback-N.conf, title "Roll back to DATE (REASON)", options
 # = /etc/kernel/cmdline + iceland.rollback=N (the initramfs does the swap, see dracut module iceland).
-# Writes only inside the Fedora btrfs and /boot/loader/entries. ICELAND_ROOT: PC test prefix.
+# Writes only inside the btrfs top level and /boot/loader/entries. ICELAND_ROOT: PC test prefix.
+# 0.28.53-28: no grub2-* command is needed (Arch has grub-editenv; only a read-only "list" of /boot/grub2/grubenv
+# is used, for the .info file); grub-mkconfig / grub-install are never called.
 set -u
 R=${ICELAND_ROOT:-}
 KEEP=3
@@ -53,6 +56,14 @@ snap_delete() {
 	btrfs property set -ts "$1" ro false 2>/dev/null; btrfs subvolume delete "$1" >/dev/null
 }
 
+# the default entry, read-only, from the grubenv the running system boots with (Fedora: grub2-editenv, Arch: grub-editenv)
+genv_default() {
+	local ed f=$R/boot/grub2/grubenv
+	ed=$(command -v grub-editenv 2>/dev/null || command -v grub2-editenv 2>/dev/null)
+	[ -n "$ed" ] && [ -r "$f" ] || return 0
+	"$ed" "$f" list 2>/dev/null | sed -n 's/^saved_entry=//p' | head -n 1
+}
+
 list_snaps() { ls -1d "$TOP"/snapshots/root-* 2>/dev/null | grep -v '\.info$' | sort; }
 
 create() {
@@ -68,7 +79,7 @@ create() {
 		echo "reason=$reason"
 		echo "kernel=$(uname -r)"
 		echo "subvol=$SUBVOL"
-		echo "default=$(grub2-editenv - list 2>/dev/null | sed -n 's/^saved_entry=//p')"
+		echo "default=$(genv_default)"
 		echo "command=$(tr '\0' ' ' < /proc/$PPID/cmdline 2>/dev/null | cut -c1-200)"
 	} > "$TOP/snapshots/$name.info"
 	log "snapshot $name"
@@ -124,6 +135,28 @@ entries() {
 	done
 }
 
+# read-only: what "rollback NAME" would do; rc 0 = it would work
+check_rollback() {
+	local name=$1 s kv v ok=0
+	case "$name" in *[!A-Za-z0-9._-]*|'') echo "check: bad name"; return 1 ;; esac
+	top_mount || return 1
+	s=$TOP/snapshots/$name
+	if [ ! -d "$s" ]; then echo "check $name: NO such snapshot"; ok=1
+	else
+		[ -n "$R" ] || [ "$(btrfs property get -ts "$s" ro 2>/dev/null)" = ro=true ] || { echo "check $name: not read-only"; ok=1; }
+		[ -n "$SUBVOL" ] && [ -d "$TOP/$SUBVOL" ] || { echo "check $name: no root subvolume ${SUBVOL:-?} in the top level"; ok=1; }
+		kv=""; for v in $(ls -1 "$s/usr/lib/modules" 2>/dev/null | sort -V -r); do
+			[ -e "$R/boot/vmlinuz-$v" ] || [ -e "$R/bootfs/arch1/vmlinuz-$v" ] || [ -e "$R/boot/arch1/vmlinuz-$v" ] && { kv=$v; break; }; done
+		echo "check $name: snapshot present, $(du -sh --apparent-size "$s" 2>/dev/null | cut -f1) apparent; kernels in it: $(ls -1 "$s/usr/lib/modules" 2>/dev/null | tr '\n' ' ')"
+		echo "check $name: newest of them with boot files: ${kv:-NONE (the rollback root would need a kernel the boot partition still has)}"
+		[ -n "$kv" ] || ok=1
+		echo "check $name: rollback would rename $SUBVOL to $SUBVOL.before-rollback-<UTC stamp> and make a writable snapshot of $name the new $SUBVOL (next boot; no boot entry changes)"
+	fi
+	top_umount
+	[ $ok = 0 ] && echo "check $name: OK" || echo "check $name: NOT OK"
+	return $ok
+}
+
 rollback_now() {
 	local name=$1 stamp
 	case "$name" in *[!A-Za-z0-9._-]*|'') echo "bad name"; return 1 ;; esac
@@ -156,6 +189,8 @@ case "${1:-}" in
 	entries) top_mount && { entries; top_umount; } ;;
 	prune) top_mount && { prune; entries; top_umount; } ;;
 	rollback) rollback_now "${2:-}" || rc=1 ;;
-	*) sed -n '3,9p' "$0"; exit 2 ;;
+	check) check_rollback "${2:-}" || rc=1 ;;
+	newest) top_mount && { s=$(list_snaps | tail -n 1); echo "${s##*/}"; top_umount; } ;;
+	*) sed -n '3,10p' "$0"; exit 2 ;;
 esac
 exit $rc

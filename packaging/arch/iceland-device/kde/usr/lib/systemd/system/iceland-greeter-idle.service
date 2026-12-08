@@ -1,0 +1,21 @@
+# iceland-device-kde 0.28.53-29: the login screen's idle handling (dim 60 s, panel off 120 s, suspend on battery at
+# 10 min unless a sleep block; the greeter at the user's brightness). Acts only while seat0's active session is a
+# greeter and no user session is on seat0; idle otherwise. See /usr/libexec/iceland/iceland-greeter-idle.
+# Ordered after systemd-backlight's unit so that at shutdown it stops FIRST: it sets the user's level before
+# systemd-backlight saves the brightness (not the greeter's maximum). Settings: /etc/iceland/greeter-idle.conf.
+[Unit]
+Description=OnePlus Pad 4 (Plasma): login screen idle (dim, panel off, suspend on battery)
+Documentation=file:///usr/libexec/iceland/iceland-greeter-idle
+After=systemd-logind.service systemd-backlight@backlight:ktz8869-backlight.service systemd-user-sessions.service
+ConditionPathExists=/usr/bin/kwin_wayland
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/iceland/iceland-greeter-idle run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=10
+Nice=5
+
+[Install]
+WantedBy=graphical.target

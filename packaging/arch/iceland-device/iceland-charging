@@ -1,51 +1,93 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# iceland-charging (iceland-device 0.28-12, wf/chgmode): the charging mode of a cable power-on.
+# iceland-charging (iceland-device; 0.28-12 wf/chgmode, 0.28.53-23 battery screen): the charging mode of a cable
+# power-on (a power-on by the USB charger alone, or ABL's / the bootloader's charger mode).
 #
-# A Pad 4 that is switched off with a USB cable in is powered on again by VBUS; ABL starts the boot partition in
-# its off-mode charging mode (stock: Android's charging screen, "androidboot.mode=charger"). Up to 0.28-11 Fedora
-# then came up with its desktop. Now U-Boot (patch 0011) passes ABL's mode to Linux (/chosen/u-boot,abl-boot-mode),
-# iceland-charging-generator makes iceland-charging.target this boot's default target (multi-user.target without
-# the desktop: the battery guard with every stock limit, the thermal policy, the firmware and charger services all
-# run as in a normal boot), and this program, run by iceland-charging.service, does what stock's charging screen
-# does, the simplest safe way:
-#   - the panel stays dark: bl_power = 4 (FB_BLANK_POWERDOWN) on every backlight and blank = 4 on the frame buffer
-#     consoles; the brightness itself is never written (the values before are kept in RUN/charging-panel and put
-#     back by "restore", which iceland-charging.service runs whenever it stops); no LED, no battery picture;
+# iceland-charging.target is this boot's default target: multi-user.target without the desktop (the battery guard
+# with every stock limit, the thermal policy, the firmware and charger services all run as in a normal boot). This
+# program, run by iceland-charging.service, is the charging screen:
+#   - the battery screen: battery %, a battery picture, the charging power (W, from the USB input) and
+#     "CHARGING" / "NOT CHARGING" / "FULL", drawn straight into the frame buffer (/dev/fb0; no compositor, no font
+#     file: a built-in 5x7 font). It is shown for SHOW_S (8 s) at the start and at every short press of the power key,
+#     then the panel goes dark (bl_power = 4 and brightness 0 on every backlight, blank = 4 on the frame buffers).
+#     The text console never shows in this mode: the frame buffer console is unbound from fb0 (vtconsole bind = 0),
+#     the kernel's console log level is 1, and iceland-charging.service conflicts with getty@tty1. All of it is put
+#     back by "restore" (ExecStopPost), which runs whenever the service stops (also before the desktop starts).
+#   - holding the power key LONG_S (2 s): the desktop (graphical.target is isolated; then, and only then,
+#     iceland-slot-mark and iceland-boot-confirm run, as after every normal boot) - but only at or above
+#     CHARGER_MIN_BOOT_PERCENT (/etc/iceland/boot.conf, default 5): below it the battery screen says
+#     "CHARGE TO 5 % TO START" and the mode stays (a flat battery would drain again in the desktop: a power-on loop).
+#     An unreadable capacity does not block the desktop.
 #   - the cable is pulled -> power off: the cable counts as out only when the charger's online reads 0 AND the port's
 #     present (kernel-iceland's CID) reads 0 (or does not exist while the guard holds no input cut) for UNPLUG_S
 #     seconds in a row. An unreadable or undecided reading never counts as out (a power-off with the cable still in
 #     is a new cable power-on). Checked once more right before the power-off;
-#   - a press of the power key (KEY_POWER from the PMIC's power key, read only, never grabbed; the action at the
-#     release) -> the panel is lit again and graphical.target is isolated: the desktop starts as in a normal boot
-#     (then, and only then, iceland-slot-mark and iceland-boot-confirm run, as after every normal boot);
 #   - no cable seen at all within NO_CABLE_S of the start (the mode was wrong, or the cable was pulled during the
-#     boot... the careful reading: a person may be holding the tablet) -> the desktop, as before 0.28-12.
+#     boot): the desktop as before, but below CHARGER_MIN_BOOT_PERCENT a power-off (nothing could charge it).
+#   - 0.28.53-24 (a lean charging mode; 26 Nov: 1 % battery, 8.5 W in from a 5 V charger and still discharging):
+#     iceland-charging.target pulls in only basic.target + logind, the battery guard, the thermal policy and this
+#     service (no network, no SSH, no Tailscale / DroidLoom, no audio); every CPU policy's maximum is lowered to
+#     CHARGER_CPU_CAP_PCT (default 40 %) of its hardware maximum (never raised, so a thermal cap below it stays;
+#     restore lifts it); one telemetry line per TELEMETRY_S (60 s) in the journal: battery %, status, battery current /
+#     voltage / temperature, the input type / V / A / W, the CPU caps (for chgmode-measure.tablet.sh in the next boot).
 # logind would otherwise power the tablet off at the power key: the service runs this under a systemd-inhibit lock
-# on handle-power-key and handle-lid-switch. The battery guard is not touched and does not depend on any of this.
+# on handle-power-key and handle-lid-switch. The battery guard is not touched, no charger register is written.
+#   - 0.28.53-29: a short press TOGGLES the battery screen (shown -> dark at once; dark -> shown for SHOW_S). logind
+#     ignores short presses now (HandlePowerKey=ignore) and powers off at a 5 s hold (HandlePowerKeyLongPress), which
+#     this service's lock blocks here; the battery guard leaves the key alone while /run/iceland/charging-mode exists.
+#     The 2 s hold that starts the desktop also starts a transient unit (iceland-charging-keyhold, IgnoreOnIsolate)
+#     that blocks handle-power-key for KEYHOLD_S (10 s), so a key still held past 5 s does not power off.
 #
 #   iceland-charging run       the watcher (iceland-charging.service)
-#   iceland-charging restore   light the panel again (ExecStopPost; idempotent)
-#   iceland-charging status    the mode from the DT, the cable decision, the panel state
-# Test hooks: ICELAND_USB ICELAND_DT_CHOSEN ICELAND_BACKLIGHT_SYS ICELAND_FB_SYS ICELAND_RUN ICELAND_INPUT
-# ICELAND_INPUT_SYS ICELAND_PWRKEY_DEV ICELAND_CHG_STEP_S ICELAND_CHG_UNPLUG_S ICELAND_CHG_NO_CABLE_S
-# ICELAND_CHG_MAX_S (tests: leave the loop after that many seconds).
-import errno, os, select, struct, subprocess, sys, syslog, time
+#   iceland-charging restore   panel, console, log level back (ExecStopPost; idempotent)
+#   iceland-charging status    the mode from the DT, the cable decision, the battery, the panel state
+#   iceland-charging screen [note]   draw the battery screen once (tests, or by hand in the charging mode)
+# Test hooks: ICELAND_USB ICELAND_BAT ICELAND_DT_CHOSEN ICELAND_BACKLIGHT_SYS ICELAND_FB_SYS ICELAND_FB_DEV
+# ICELAND_VTCON_SYS ICELAND_PRINTK ICELAND_RUN ICELAND_INPUT ICELAND_INPUT_SYS ICELAND_PWRKEY_DEV ICELAND_BOOT_CONF
+# ICELAND_CHG_STEP_S ICELAND_CHG_UNPLUG_S ICELAND_CHG_NO_CABLE_S ICELAND_CHG_SHOW_S ICELAND_CHG_LONG_S
+# ICELAND_CHG_MAX_S (tests: leave the loop after that many seconds) ICELAND_SYSTEMCTL ICELAND_SYSTEMD_RUN.
+import errno, mmap, os, select, struct, subprocess, sys, syslog, time
 
 USB = os.environ.get("ICELAND_USB", "/sys/class/power_supply/qcom-battmgr-usb")
+BAT = os.environ.get("ICELAND_BAT", "/sys/class/power_supply/qcom-battmgr-bat")
 DT = os.environ.get("ICELAND_DT_CHOSEN", "/proc/device-tree/chosen")
 BL_SYS = os.environ.get("ICELAND_BACKLIGHT_SYS", "/sys/class/backlight")
 FB_SYS = os.environ.get("ICELAND_FB_SYS", "/sys/class/graphics")
+FB_DEV = os.environ.get("ICELAND_FB_DEV", "/dev/fb0")
+VTCON_SYS = os.environ.get("ICELAND_VTCON_SYS", "/sys/class/vtconsole")
+PRINTK = os.environ.get("ICELAND_PRINTK", "/proc/sys/kernel/printk")
 RUN = os.environ.get("ICELAND_RUN", "/run/iceland")
 INPUT = os.environ.get("ICELAND_INPUT", "/dev/input")
 INPUT_SYS = os.environ.get("ICELAND_INPUT_SYS", "/sys/class/input")
 PWRKEY_DEV = os.environ.get("ICELAND_PWRKEY_DEV")
+BOOTCONF = os.environ.get("ICELAND_BOOT_CONF", "/etc/iceland/boot.conf")
+CPUFREQ = os.environ.get("ICELAND_CPUFREQ", "/sys/devices/system/cpu/cpufreq")
+THERMAL = os.environ.get("ICELAND_THERMAL", "/sys/class/thermal")
+WAKEALARM = os.environ.get("ICELAND_WAKEALARM", "/sys/class/rtc/rtc0/wakealarm")
+WAKEUP_SYS = os.environ.get("ICELAND_WAKEUP_SYS", "/sys/class/wakeup")
+SV_PARAMS = os.environ.get("ICELAND_SV_PARAMS", "/sys/module/iceland_supervooc/parameters")
+MODPROBE_D = os.environ.get("ICELAND_MODPROBE_D", "/run/modprobe.d")
+PROC_KERNEL = os.environ.get("ICELAND_PROC_KERNEL", "/proc/sys/kernel")
+WATCHDOG_DEV = os.environ.get("ICELAND_WATCHDOG_DEV", "/dev/watchdog0")
+BUSCTL = os.environ.get("ICELAND_BUSCTL", "busctl")
+MODPROBE = os.environ.get("ICELAND_MODPROBE", "modprobe")
+FIRST_AWAKE_S = float(os.environ.get("ICELAND_CHG_FIRST_AWAKE_S", "60"))  # awake after entering the mode
+WAKE_EVERY_S = int(os.environ.get("ICELAND_CHG_WAKE_EVERY_S", "600"))     # the RTC wake while suspended
+POST_WAKE_S = float(os.environ.get("ICELAND_CHG_POST_WAKE_S", "10"))      # awake after a resume (fresh readings)
+HOT_DC = 400                            # 40.0 C (battery temp in 0.1 C): stay awake at or above
+USB_ZONES = ("usb-temp-l-thermal", "usb-temp-r-thermal", "usb-therm-thermal", "usb-therm")   # as the battery guard
+TELEMETRY_S = float(os.environ.get("ICELAND_CHG_TELEMETRY_S", "60"))   # one battery / input line in the journal
+SYSTEMCTL = os.environ.get("ICELAND_SYSTEMCTL", "systemctl")
 STEP_S = float(os.environ.get("ICELAND_CHG_STEP_S", "1"))          # one cable reading per step
 UNPLUG_S = float(os.environ.get("ICELAND_CHG_UNPLUG_S", "5"))      # out this long in a row -> power off
 NO_CABLE_S = float(os.environ.get("ICELAND_CHG_NO_CABLE_S", "120")) # never in within this time -> the desktop
+SHOW_S = float(os.environ.get("ICELAND_CHG_SHOW_S", "8"))          # the battery screen stays this long
+LONG_S = float(os.environ.get("ICELAND_CHG_LONG_S", "2"))          # a power-key hold this long = the desktop
+SYSTEMD_RUN = os.environ.get("ICELAND_SYSTEMD_RUN", "systemd-run")  # 0.28.53-29: keyhold()
+KEYHOLD_S = 10                          # 0.28.53-29: the power-key block across the isolate (logind's long press is 5 s)
 MAX_S = float(os.environ.get("ICELAND_CHG_MAX_S", "0"))            # tests only: 0 = for ever
-PANEL = RUN + "/charging-panel"         # what the panel files held before the blank (restore puts them back)
+PANEL = RUN + "/charging-panel"         # what the panel / console files held before (restore puts them back)
 CUT_MARK = RUN + "/input-cut"           # the battery guard holds the charger input cut (online may read 0)
 PWRKEY_RESCAN_S = 30
 EV_KEY, KEY_POWER, KEY_A, KEY_Z, KEY_SPACE = 1, 116, 30, 44, 57
@@ -78,6 +120,178 @@ def wr(p, v):
         return False
 
 
+def conf_int(key, default):
+    try:
+        with open(BOOTCONF) as f:
+            for line in f:
+                if line.startswith(key + "="):
+                    v = line.split("=", 1)[1].split("#")[0].strip()
+                    if v.isdigit():
+                        default = int(v)
+    except OSError:
+        pass
+    return default
+
+
+MIN_PCT = max(0, min(50, conf_int("CHARGER_MIN_BOOT_PERCENT", 5)))
+CPU_CAP_PCT = max(0, min(100, conf_int("CHARGER_CPU_CAP_PCT", 40)))   # 0 or 100 = no cap
+
+
+def conf_str(key, default):
+    try:
+        with open(BOOTCONF) as f:
+            for line in f:
+                if line.startswith(key + "="):
+                    default = line.split("=", 1)[1].split("#")[0].strip() or default
+    except OSError:
+        pass
+    return default
+
+
+SLEEP_MODE = "0" if conf_str("CHARGER_SLEEP", "auto") == "0" else "auto"
+SUPERVOOC_ALLOW = conf_str("CHARGER_SUPERVOOC", "0") == "1"
+CHGMODE_MARK = RUN + "/charging-mode"   # the battery guard (KEEP_AWAKE=auto) leaves sleep to this program while it exists
+
+
+# ---- SuperVOOC in the charging mode (0.28.53-25): the module is told; it charges fast only with CHARGER_SUPERVOOC=1 ----
+def supervooc_chgmode(on):
+    """iceland_supervooc.chgmode=1 (+ chgmode_allow=CHARGER_SUPERVOOC) for this boot: a modprobe.d file in /run for a
+    later load, and the parameters of a loaded module; off: both back to 0, the file removed"""
+    conf = os.path.join(MODPROBE_D, "iceland-supervooc-chgmode.conf")
+    allow = "1" if (on and SUPERVOOC_ALLOW) else "0"
+    try:
+        if on:
+            os.makedirs(MODPROBE_D, exist_ok=True)
+            with open(conf, "w") as f:
+                f.write("# iceland-charging (charging mode of this boot; CHARGER_SUPERVOOC in /etc/iceland/boot.conf)\n"
+                        "options iceland_supervooc chgmode=1 chgmode_allow=%s\n" % allow)
+        else:
+            os.remove(conf)
+    except OSError:
+        pass
+    for p, v in (("chgmode", "1" if on else "0"), ("chgmode_allow", allow)):
+        if os.path.exists(os.path.join(SV_PARAMS, p)):
+            wr(os.path.join(SV_PARAMS, p), v)
+
+
+def hang_guard():
+    """0.28.53-26 (kernel agent, q92g; the charging mode runs unattended): a hang or panic must reboot, not drain the
+    battery. The kernel command line cannot differ per boot (the charger boot is found in the running system), so the
+    runtime equivalents of "rd.driver.pre=qcom_wdt systemd.watchdog_sec=30 sysctl.kernel.panic=10 softlockup_panic=1":
+      - qcom_wdt loaded (it is in the initramfs; modprobe here if /dev/watchdog0 is missing);
+      - PID 1's hardware watchdog on: RuntimeWatchdogSec 30 s (70-iceland-watchdog.conf sets it for every boot; set here
+        through systemd's D-Bus property if it is off, e.g. a local override);
+      - kernel.panic >= 10 s reboot (60-iceland-panic.conf sets 10 for every boot) and kernel.softlockup_panic = 1 for
+        this mode only (restore puts the values before back). Not panic_on_oops: a GPU / Wi-Fi oops would reboot into the
+        charging mode again and again."""
+    if not os.path.exists(WATCHDOG_DEV):
+        try:
+            subprocess.run([MODPROBE, "qcom_wdt"], stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    ok, cur = systemctl("show", "-p", "RuntimeWatchdogUSec", "--value")
+    cur = cur.strip() if ok else "?"
+    if cur in ("0", "infinity", "", "?") or cur.startswith("0"):
+        try:
+            r = subprocess.run([BUSCTL, "set-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                                "org.freedesktop.systemd1.Manager", "RuntimeWatchdogUSec", "t", "30000000"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            cur = "30s (set now)" if r.returncode == 0 else "off (setting it failed: %s)" % (r.stderr or r.stdout).strip()[:100]
+        except (OSError, subprocess.SubprocessError) as e:
+            cur = "off (%s)" % e
+    p = num(PROC_KERNEL + "/panic")
+    if p is None or p <= 0 or p > 10:
+        wr(PROC_KERNEL + "/panic", "10")
+    wr(PROC_KERNEL + "/softlockup_panic", "1")
+    log("iceland-charging: hang guard: watchdog %s (%s), RuntimeWatchdog %s, kernel.panic %s, softlockup_panic %s" % (
+        WATCHDOG_DEV, "present" if os.path.exists(WATCHDOG_DEV) else "MISSING", cur,
+        rd(PROC_KERNEL + "/panic", "?"), rd(PROC_KERNEL + "/softlockup_panic", "?")))
+
+
+def supervooc_session():
+    """True while the SuperVOOC driver holds its wakeup source (a session runs)"""
+    try:
+        names = os.listdir(WAKEUP_SYS)
+    except OSError:
+        return False
+    for n in names:
+        d = os.path.join(WAKEUP_SYS, n)
+        if "vooc" in (rd(d + "/name", "") or "").lower():
+            t = num(d + "/active_time_ms")       # > 0 only while the source is active
+            if t is None or t > 0:
+                return True
+    return False
+
+
+def usb_temp_max():
+    """the hottest USB-C connector zone in C, None when none can be read"""
+    vals = []
+    try:
+        zs = sorted(os.listdir(THERMAL))
+    except OSError:
+        return None
+    for z in zs:
+        if not z.startswith("thermal_zone"):
+            continue
+        if (rd(os.path.join(THERMAL, z, "type"), "") or "") in USB_ZONES:
+            t = num(os.path.join(THERMAL, z, "temp"))
+            if t is not None and -30 < t / 1000.0 < 125:
+                vals.append(t / 1000.0)
+    return max(vals) if vals else None
+
+
+# ---- the CPU cap (0.28.53-24): the charging mode needs almost no CPU; a lower maximum is always within stock ----------
+def policies():
+    try:
+        return [os.path.join(CPUFREQ, n) for n in sorted(os.listdir(CPUFREQ)) if n.startswith("policy")]
+    except OSError:
+        return []
+
+
+def cpu_cap_target(pol):
+    """the highest available frequency at or below CPU_CAP_PCT of the policy's maximum (None: no cap)"""
+    if CPU_CAP_PCT in (0, 100):
+        return None
+    mx = num(pol + "/cpuinfo_max_freq")
+    if not mx:
+        return None
+    try:
+        avail = sorted(int(x) for x in (rd(pol + "/scaling_available_frequencies", "") or "").split())
+    except ValueError:
+        avail = []
+    want = mx * CPU_CAP_PCT // 100
+    if avail:
+        below = [f for f in avail if f <= want]
+        return below[-1] if below else avail[0]
+    mn = num(pol + "/cpuinfo_min_freq") or 0
+    return max(mn, want)
+
+
+def cpu_cap():
+    """lower scaling_max_freq to the cap; never raise it (a thermal cap below ours stays)"""
+    for pol in policies():
+        t = cpu_cap_target(pol)
+        cur = num(pol + "/scaling_max_freq")
+        if t and cur and cur > t:
+            wr(pol + "/scaling_max_freq", str(t))
+
+
+def telemetry():
+    b = battery()
+    def f(p, div, fmt):
+        v = num(p)
+        return fmt % (v / div) if v is not None else "?"
+    caps = "/".join(f(p + "/scaling_max_freq", 1e6, "%.2f") for p in policies()) or "?"
+    ut = rd(USB + "/usb_type", "?") or "?"
+    if "[" in ut and "]" in ut:      # sysfs lists every type and brackets the one in force
+        ut = ut[ut.index("[") + 1:ut.index("]")]
+    log("iceland-charging: battery %s %% %s, Ibat %s A, Vbat %s V, Tbat %s C; input %s %s V %s A %s W; cpu max %s GHz" % (
+        b["pct"] if b["pct"] is not None else "?", b["status"] or "?", f(BAT + "/current_now", 1e6, "%+.2f"),
+        f(BAT + "/voltage_now", 1e6, "%.3f"), f(BAT + "/temp", 10, "%.1f"), ut,
+        f(USB + "/voltage_now", 1e6, "%.2f"), f(USB + "/current_now", 1e6, "%.2f"),
+        "%.1f" % b["watts"] if b["watts"] is not None else "?", caps))
+
+
 def dt_mode():
     """(mode, source) from the DT U-Boot handed over; ("", "") without patch 0011"""
     def prop(n):
@@ -105,33 +319,80 @@ def cable():
     return None
 
 
-# ---- the panel ---------------------------------------------------------------------------------------------------
-def panel_files():
-    """[(path, off value)]: bl_power of every backlight, blank of every frame buffer (fbN)"""
+def num(p):
+    v = rd(p)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def battery():
+    """{pct, status, watts}: pct None when unreadable; watts = USB input V x I (None when unknown)"""
+    pct = num(BAT + "/capacity")
+    st = (rd(BAT + "/status", "") or "").lower()
+    v, i = num(USB + "/voltage_now"), num(USB + "/current_now")
+    w = abs(v * i) / 1e12 if v is not None and i is not None else None
+    return {"pct": pct, "status": st, "watts": w}
+
+
+# ---- the panel and the console ------------------------------------------------------------------------------------
+def backlights():
+    try:
+        return [os.path.join(BL_SYS, n) for n in sorted(os.listdir(BL_SYS))]
+    except OSError:
+        return []
+
+
+def fb_blanks():
+    try:
+        names = sorted(os.listdir(FB_SYS))
+    except OSError:
+        return []
+    return [os.path.join(FB_SYS, n, "blank") for n in names
+            if n.startswith("fb") and n[2:].isdigit() and os.path.exists(os.path.join(FB_SYS, n, "blank"))]
+
+
+def fbcons():
+    """vtconsole bind files of the frame buffer console(s)"""
     out = []
-    for d, attr in ((BL_SYS, "bl_power"), (FB_SYS, "blank")):
-        try:
-            names = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for n in names:
-            if attr == "blank" and not (n.startswith("fb") and n[2:].isdigit()):
-                continue    # fb0, fb1, ...: not fbcon
-            p = os.path.join(d, n, attr)
-            if os.path.exists(p):
-                out.append((p, BLANK_OFF))
+    try:
+        names = sorted(os.listdir(VTCON_SYS))
+    except OSError:
+        return out
+    for n in names:
+        if "frame buffer" in (rd(os.path.join(VTCON_SYS, n, "name"), "") or "").lower():
+            out.append(os.path.join(VTCON_SYS, n, "bind"))
     return out
 
 
-def panel_off():
+def save_state():
+    """once per mode: what restore puts back ("path value" lines)"""
+    if os.path.exists(PANEL):
+        return
     saved = []
-    for p, off in panel_files():
-        before = rd(p)
-        if attr_ok(before):
-            saved.append("%s %s" % (p, before))
-        else:
-            saved.append("%s 0" % p)    # a blank file that cannot be read back: "on" when restored
-        wr(p, off)
+    for b in backlights():
+        for attr in ("brightness", "bl_power"):
+            v = rd(os.path.join(b, attr))
+            if v is not None and v.isdigit():
+                saved.append("%s %s" % (os.path.join(b, attr), "0" if attr == "bl_power" and v == BLANK_OFF else v))
+    for p in fb_blanks():
+        v = rd(p)
+        saved.append("%s %s" % (p, v if v is not None and v.isdigit() and v != BLANK_OFF else "0"))
+    for p in fbcons():
+        v = rd(p)
+        saved.append("%s %s" % (p, v if v in ("0", "1") else "1"))
+    v = rd(PRINTK)
+    if v:
+        saved.append("%s %s" % (PRINTK, v.split()[0]))
+    for k in ("panic", "softlockup_panic"):     # 0.28.53-26: the hang guard's values are put back by restore
+        v = rd(PROC_KERNEL + "/" + k)
+        if v is not None and v.lstrip("-").isdigit():
+            saved.append("%s %s" % (PROC_KERNEL + "/" + k, v))
+    for pol in policies():      # 0.28.53-24: the CPU cap is lifted again by restore
+        v = rd(pol + "/scaling_max_freq")
+        if v and v.isdigit():
+            saved.append("%s %s" % (pol + "/scaling_max_freq", v))
     try:
         os.makedirs(RUN, exist_ok=True)
         tmp = PANEL + ".tmp"
@@ -140,33 +401,265 @@ def panel_off():
         os.replace(tmp, PANEL)
     except OSError as e:
         log("iceland-charging: %s: %s" % (PANEL, e.strerror), syslog.LOG_WARNING)
-    log("iceland-charging: panel off (%s)" % (", ".join(p for p, _ in panel_files()) or "no backlight / frame buffer"))
 
 
-def attr_ok(v):
-    return v is not None and v.isdigit() and v != BLANK_OFF
+def console_off():
+    """the text console never shows in this mode"""
+    for p in fbcons():
+        wr(p, "0")
+    if os.path.exists(PRINTK):
+        cur = (rd(PRINTK, "") or "").split()
+        if cur:
+            wr(PRINTK, "1 %s" % " ".join(cur[1:]) if len(cur) > 1 else "1")
 
 
-def panel_on():
-    """put back what panel_off saw (0 = on for anything unknown); then forget it"""
-    done = set()
+def saved_brightness():
+    out = {}
+    try:
+        with open(PANEL) as f:
+            for l in f.read().splitlines():
+                p, _, v = l.rpartition(" ")
+                if p.endswith("/brightness") and v.isdigit():
+                    out[os.path.dirname(p)] = int(v)
+    except OSError:
+        pass
+    return out
+
+
+def panel_light():
+    """the panel on for the battery screen: at least a third of the brightness it had (a dark 0 gets a third of max)"""
+    saved = saved_brightness()
+    for p in fb_blanks():
+        wr(p, "0")
+    for b in backlights():
+        mx = num(os.path.join(b, "max_brightness")) or 0
+        want = max(saved.get(b, 0), mx // 3) if mx else saved.get(b, 0)
+        if want:
+            wr(os.path.join(b, "brightness"), str(min(want, mx) if mx else want))
+        wr(os.path.join(b, "bl_power"), "0")
+
+
+def panel_dark():
+    for b in backlights():
+        wr(os.path.join(b, "bl_power"), BLANK_OFF)
+        wr(os.path.join(b, "brightness"), "0")
+    for p in fb_blanks():
+        wr(p, BLANK_OFF)
+
+
+def restore():
+    """put back what save_state saw (unknown: on), console bound again; then forget it. 0.28.53-25: the charging-mode
+    mark (the battery guard blocks sleep on a charger again), the SuperVOOC chgmode parameters, the RTC alarm"""
+    try:
+        os.remove(CHGMODE_MARK)
+    except OSError:
+        pass
+    supervooc_chgmode(False)
+    if (rd(WAKEALARM, "") or "").strip():
+        wr(WAKEALARM, "0")
     try:
         with open(PANEL) as f:
             lines = f.read().splitlines()
     except OSError:
         lines = []
-    for l in lines:
+    done = set()
+    order = sorted(lines, key=lambda l: (0 if l.endswith("/brightness") or "/brightness " in l else 1))
+    for l in order:   # brightness first, then bl_power / blank: the panel comes back at its own level
         p, _, v = l.rpartition(" ")
-        if p and p not in done:
-            wr(p, v if attr_ok(v) else "0")
-            done.add(p)
-    for p, _ in panel_files():     # a backlight that appeared after the blank, or a lost state file
-        if p not in done and rd(p) != "0":
+        if not p or p in done:
+            continue
+        if p == PRINTK:
+            cur = (rd(PRINTK, "") or "").split()
+            if v.isdigit():
+                wr(PRINTK, " ".join([v] + cur[1:]))
+        elif v.isdigit():
+            wr(p, v)
+        done.add(p)
+    for b in backlights():     # a backlight that appeared later, or a lost state file
+        p = os.path.join(b, "bl_power")
+        if p not in done and rd(p) not in (None, "0"):
             wr(p, "0")
+    for p in fbcons():
+        if p not in done and rd(p) == "0":
+            wr(p, "1")
     try:
         os.remove(PANEL)
     except OSError:
         pass
+
+
+# ---- the battery screen -------------------------------------------------------------------------------------------
+# a 5x7 font (columns left to right, rows top to bottom), only the characters the screen uses
+FONT = {
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
+    "3": ("11111", "00010", "00100", "00010", "00001", "10001", "01110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
+    "%": ("11000", "11001", "00010", "00100", "01000", "10011", "00011"),
+    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    "?": ("01110", "10001", "00001", "00010", "00100", "00000", "00100"),
+    " ": ("00000",) * 7,
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    "D": ("11100", "10010", "10001", "10001", "10001", "10010", "11100"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01111"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "N": ("10001", "10001", "11001", "10101", "10011", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "10101", "01010"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+}
+
+
+class Canvas:
+    """a logical landscape canvas mapped onto the frame buffer (rotated when the frame buffer is portrait)"""
+
+    def __init__(self, fbw, fbh, rot):
+        self.fbw, self.fbh, self.rot = fbw, fbh, rot
+        self.w, self.h = (fbh, fbw) if rot in (90, 270) else (fbw, fbh)
+        self.buf = bytearray(fbw * fbh * 4)          # XRGB8888, black
+
+    def rect(self, x, y, w, h, rgb):
+        x0, y0, x1, y1 = max(0, x), max(0, y), min(self.w, x + w), min(self.h, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        # logical -> frame buffer rectangle
+        if self.rot == 90:      # logical x -> fb y, logical y -> fb (W - 1 - x)
+            fx0, fx1, fy0, fy1 = self.fbw - y1, self.fbw - y0, x0, x1
+        elif self.rot == 270:
+            fx0, fx1, fy0, fy1 = y0, y1, self.fbh - x1, self.fbh - x0
+        elif self.rot == 180:
+            fx0, fx1, fy0, fy1 = self.fbw - x1, self.fbw - x0, self.fbh - y1, self.fbh - y0
+        else:
+            fx0, fx1, fy0, fy1 = x0, x1, y0, y1
+        px = bytes((rgb & 0xff, rgb >> 8 & 0xff, rgb >> 16 & 0xff, 0)) * (fx1 - fx0)
+        for fy in range(fy0, fy1):
+            o = (fy * self.fbw + fx0) * 4
+            self.buf[o:o + len(px)] = px
+
+    def text(self, s, cx, y, scale, rgb):
+        s = s.upper()
+        gw = 6 * scale
+        x = cx - (len(s) * gw - scale) // 2
+        for ch in s:
+            g = FONT.get(ch, FONT["?"])
+            for r, row in enumerate(g):
+                c = 0
+                while c < 5:            # runs of set pixels as one rectangle
+                    if row[c] == "1":
+                        e = c
+                        while e < 5 and row[e] == "1":
+                            e += 1
+                        self.rect(x + c * scale, y + r * scale, (e - c) * scale, scale, rgb)
+                        c = e
+                    else:
+                        c += 1
+            x += gw
+
+
+def fb_geometry():
+    """(width, height, stride, bpp) of fb0 from sysfs, None when unusable"""
+    d = os.path.join(FB_SYS, os.path.basename(FB_DEV))
+    vs, bpp, stride = rd(d + "/virtual_size"), num(d + "/bits_per_pixel"), num(d + "/stride")
+    try:
+        w, h = (int(x) for x in vs.split(","))
+    except (AttributeError, ValueError):
+        return None
+    if bpp != 32 or w <= 0 or h <= 0:
+        return None
+    return w, h, stride or w * 4, bpp
+
+
+def rotation(w, h):
+    v = None
+    try:
+        with open(BOOTCONF) as f:
+            for line in f:
+                if line.startswith("CHARGER_SCREEN_ROTATE="):
+                    v = line.split("=", 1)[1].split("#")[0].strip()
+    except OSError:
+        pass
+    if v in ("0", "90", "180", "270"):
+        return int(v)
+    return 90 if h > w else 0        # auto: the text upright on a landscape-held tablet
+
+
+def draw(note=""):
+    """the battery screen into fb0; False when there is no usable frame buffer"""
+    g = fb_geometry()
+    if g is None:
+        log("iceland-charging: no 32-bit frame buffer at %s: no battery screen" % FB_DEV, syslog.LOG_WARNING)
+        return False
+    w, h, stride, _ = g
+    cv = Canvas(w, h, rotation(w, h))
+    b = battery()
+    pct = b["pct"]
+    green, amber, red, grey, white = 0x2ecc71, 0xf5a623, 0xe74c3c, 0x606060, 0xe8e8e8
+    col = green if pct is None or pct >= 20 else (amber if pct >= MIN_PCT else red)
+    # the battery picture
+    big, small = max(3, cv.h // 70), max(2, cv.h // 160)    # the % line ~ 1/10 of the height, the others ~ 1/23
+    bw, bh = cv.w // 4, cv.h // 6
+    bx, by = (cv.w - bw) // 2, cv.h // 6
+    t = max(4, bh // 14)
+    cv.rect(bx, by, bw, t, white); cv.rect(bx, by + bh - t, bw, t, white)
+    cv.rect(bx, by, t, bh, white); cv.rect(bx + bw - t, by, t, bh, white)
+    cv.rect(bx + bw, by + bh // 3, t * 2, bh // 3, white)
+    if pct is not None:
+        fill = (bw - 4 * t) * max(0, min(100, pct)) // 100
+        cv.rect(bx + 2 * t, by + 2 * t, fill, bh - 4 * t, col)
+    y = by + bh + big * 3
+    cv.text("%d %%" % pct if pct is not None else "-- %", cv.w // 2, y, big, white)
+    y += 7 * big + small * 6
+    st = b["status"]
+    line = "FULL" if st == "full" else ("CHARGING" if st == "charging" else "NOT CHARGING")
+    if b["watts"] is not None and st != "full":
+        line += "  %.1f W" % b["watts"]
+    cv.text(line, cv.w // 2, y, small, green if st in ("charging", "full") else grey)
+    y += 7 * small + small * 5
+    if note:
+        cv.text(note, cv.w // 2, y, small, amber)
+    elif pct is None or pct >= MIN_PCT:
+        cv.text("HOLD POWER TO START", cv.w // 2, y, max(2, small * 2 // 3), grey)
+    try:
+        fd = os.open(FB_DEV, os.O_RDWR)
+    except OSError as e:
+        log("iceland-charging: %s: %s" % (FB_DEV, e.strerror), syslog.LOG_WARNING)
+        return False
+    try:
+        size = stride * h
+        try:
+            m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
+        except (OSError, ValueError):
+            m = None
+        row = w * 4
+        if m is not None:
+            for y in range(h):
+                m[y * stride:y * stride + row] = cv.buf[y * row:(y + 1) * row]
+            m.close()
+        else:                           # a plain file (tests) or no mmap support
+            for y in range(h):
+                os.pwrite(fd, bytes(cv.buf[y * row:(y + 1) * row]), y * stride)
+    finally:
+        os.close(fd)
+    return True
 
 
 # ---- the power key -------------------------------------------------------------------------------------------------
@@ -202,10 +695,11 @@ def pwrkey_nodes():
 
 
 class Keys:
-    """read-only power key watcher: due() is True once a press has been released"""
+    """read-only power key watcher: wait() returns "short" (a press released before LONG_S), "long" (held LONG_S;
+    once per press, while still held) or None"""
 
     def __init__(self):
-        self.fds, self.buf, self.down, self.next_scan = {}, {}, False, 0.0
+        self.fds, self.buf, self.down_at, self.long_done, self.next_scan = {}, {}, None, False, 0.0
 
     def scan(self, now):
         if self.fds or now < self.next_scan:
@@ -219,15 +713,17 @@ class Keys:
         log("iceland-charging: power key: " + (", ".join(self.fds.values()) or "no input device with KEY_POWER yet"))
 
     def wait(self, timeout):
-        """wait up to timeout s for key events; True when a press of the power key was released"""
+        now = time.monotonic()
+        if self.down_at is not None and not self.long_done:
+            timeout = max(0.0, min(timeout, self.down_at + LONG_S - now))
         if not self.fds:
             time.sleep(timeout)
-            return False
+            return None
         try:
             r, _, _ = select.select(list(self.fds), [], [], timeout)
         except InterruptedError:
-            return False
-        due = False
+            r = []
+        ev = None
         for fd in r:
             try:
                 data = os.read(fd, EVENT.size * 64)
@@ -245,48 +741,184 @@ class Keys:
             for off in range(0, n, EVENT.size):
                 _, _, etype, code, value = EVENT.unpack_from(b, off)
                 if etype == EV_KEY and code == KEY_POWER:
-                    if value == 1:
-                        self.down = True
-                    elif value == 0 and self.down:
-                        self.down = False
-                        due = True
+                    if value == 1 and self.down_at is None:
+                        self.down_at, self.long_done = time.monotonic(), False
+                    elif value == 0 and self.down_at is not None:
+                        if not self.long_done:
+                            ev = "short"
+                        self.down_at = None
             self.buf[fd] = b[n:]
-        return due
+        if ev is None and self.down_at is not None and not self.long_done and \
+                time.monotonic() - self.down_at >= LONG_S:
+            self.long_done = True
+            ev = "long"
+        return ev
 
 
 # ---- the actions ---------------------------------------------------------------------------------------------------
 def systemctl(*args):
     try:
-        r = subprocess.run(["systemctl"] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        r = subprocess.run([SYSTEMCTL] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=30)
         return r.returncode == 0, (r.stderr or r.stdout).strip()
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
 
 
+def keyhold():
+    """0.28.53-29: logind powers off at a 5 s hold of the power key (HandlePowerKeyLongPress=poweroff); the isolate
+    below stops this service and with it the charging mode's power-key block, so a key still held from the 2 s hold
+    would reach logind's 5 s. A transient unit that survives the isolate keeps a handle-power-key block for
+    KEYHOLD_S more."""
+    cmd = [SYSTEMD_RUN, "--no-block", "--collect", "--quiet", "--unit=iceland-charging-keyhold",
+           "--property=IgnoreOnIsolate=yes", "/usr/bin/systemd-inhibit", "--what=handle-power-key",
+           "--who=iceland-charging", "--why=the desktop starts from the charging mode: a held power key is not a power-off",
+           "--mode=block", "sleep", str(KEYHOLD_S)]
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            log("iceland-charging: no power-key block across the isolate: %s" % (r.stderr or r.stdout).strip()[:160],
+                syslog.LOG_WARNING)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("iceland-charging: no power-key block across the isolate: %s" % e, syslog.LOG_WARNING)
+
+
 def desktop(why):
     log("iceland-charging: %s: the desktop (graphical.target)" % why, syslog.LOG_NOTICE)
-    panel_on()
+    if why.startswith("the power key"):
+        keyhold()
+    restore()
     ok, err = systemctl("--no-block", "isolate", "graphical.target")
     if not ok:
         log("iceland-charging: systemctl isolate graphical.target failed: %s" % err, syslog.LOG_ERR)
     return ok
 
 
-def poweroff(out_s):
-    log("iceland-charging: the cable is out (%.0f s): power off" % out_s, syslog.LOG_NOTICE)
+def poweroff(why):
+    log("iceland-charging: %s: power off" % why, syslog.LOG_NOTICE)
     ok, err = systemctl("--no-block", "poweroff")
     if not ok:
         log("iceland-charging: systemctl poweroff failed: %s" % err, syslog.LOG_ERR)
     return ok
 
 
+def low():
+    p = battery()["pct"]
+    return p is not None and p < MIN_PCT
+
+
+class Sleeper:
+    """0.28.53-25 (owner 27 Nov; AOSP charger's ChargerEnableSuspend model): s2idle while charging with an RTC wake
+    every WAKE_EVERY_S. The ADSP / SOCCP firmware charges with the same limits awake or asleep (26 Nov: +1.7 A in
+    s2idle on a 5 V charger); stock OPLUS stays awake only because its charge policy runs on the AP."""
+
+    def __init__(self, start):
+        self.start, self.resumed_at, self.nocharge, self.refused_until, self.said = start, None, 0, 0.0, None
+
+    def reason_awake(self, now, shown, key_down, c):
+        """why the tablet must stay awake now, or None"""
+        if SLEEP_MODE == "0":
+            return "CHARGER_SLEEP=0"
+        if now - self.start < FIRST_AWAKE_S:
+            return "the first %.0f s" % FIRST_AWAKE_S
+        if shown or key_down:
+            return "the battery screen / the power key"
+        if c is not True:
+            return "the cable is not seen in"
+        if self.resumed_at is not None and now - self.resumed_at < POST_WAKE_S:
+            return "just woke up"
+        if now < self.refused_until:
+            return "the last suspend was refused"
+        if supervooc_session():
+            return "a SuperVOOC session runs"
+        bt, bi = num(BAT + "/temp"), num(BAT + "/current_now")
+        if bt is None or bi is None:
+            return "battery readings missing (stale)"
+        if bt >= HOT_DC:
+            return "battery at %.1f C (>= 40 C)" % (bt / 10.0)
+        ut = usb_temp_max()
+        if ut is not None and ut >= HOT_DC / 10.0:
+            return "USB-C connector at %.1f C (>= 40 C)" % ut
+        if self.nocharge >= 2:
+            if bi > 0:
+                self.nocharge = 0
+                log("iceland-charging: charging again (%+.2f A): sleep allowed again" % (bi / 1e6), syslog.LOG_NOTICE)
+            else:
+                return "no charging on two wakes in a row (charger online, current %+.2f A)" % (bi / 1e6)
+        return None
+
+    def note(self, why):
+        if why != self.said:
+            self.said = why
+            if why:
+                log("iceland-charging: awake: %s" % why)
+
+    def sleep(self):
+        """suspend (systemd's suspend = s2idle, no wakeup_count handshake) with the RTC wake; returns "timer",
+        "event" or "refused" """
+        wr(WAKEALARM, "0")                       # clear an old alarm first (the kernel refuses to overwrite one)
+        if not wr(WAKEALARM, "+%d" % WAKE_EVERY_S):
+            log("iceland-charging: no RTC wake alarm: not suspending", syslog.LOG_WARNING)
+            self.refused_until = time.monotonic() + WAKE_EVERY_S
+            return "refused"
+        telemetry()
+        log("iceland-charging: suspend (s2idle), RTC wake in %d s" % WAKE_EVERY_S)
+        ok, err = systemctl("suspend")
+        now = time.monotonic()
+        alarm = (rd(WAKEALARM, "") or "").strip()
+        if not ok:
+            wr(WAKEALARM, "0")
+            log("iceland-charging: suspend refused (%s): awake for %d s (battery guard KEEP_AWAKE=1?)" %
+                (err[:160], WAKE_EVERY_S), syslog.LOG_WARNING)
+            self.refused_until = now + WAKE_EVERY_S
+            return "refused"
+        self.resumed_at = now
+        if alarm:                                # still armed: something else woke the tablet
+            wr(WAKEALARM, "0")
+            log("iceland-charging: woke up (not the timer: power key, cable or firmware event)")
+            return "event"
+        b = battery()
+        on, bi = cable(), num(BAT + "/current_now")
+        if on is True and bi is not None and bi <= 0:
+            self.nocharge += 1
+        elif bi is not None and bi > 0:
+            self.nocharge = 0
+        log("iceland-charging: timer wake: %s %%, current %s A, no-charge wakes in a row %d" %
+            (b["pct"] if b["pct"] is not None else "?", "%+.2f" % (bi / 1e6) if bi is not None else "?", self.nocharge))
+        telemetry()
+        return "timer"
+
+
 def run():
     mode, src = dt_mode()
-    log("iceland-charging: charging mode (ABL boot mode %s; %s)" % (mode or "none", src or "no source"),
+    b = battery()
+    log("iceland-charging: charging mode (ABL boot mode %s; %s); battery %s %%, %s; desktop from %d %%" %
+        (mode or "none", src or "no source", b["pct"] if b["pct"] is not None else "?", b["status"] or "?", MIN_PCT),
         syslog.LOG_NOTICE)
     start = time.monotonic()
-    panel_off()
+    save_state()
+    console_off()
+    cpu_cap()
+    hang_guard()
+    supervooc_chgmode(True)
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        with open(CHGMODE_MARK, "w") as f:
+            f.write("%d\n" % os.getpid())
+    except OSError:
+        pass
+    telemetry()
+    last_tel = time.monotonic()
+    sleeper = Sleeper(start)
+    note = ""
+
+    def show(n=""):
+        panel_light()
+        draw(n)
+        return time.monotonic() + SHOW_S
+
+    shown_until = show()
+    last_draw = time.monotonic()
     keys = Keys()
     seen, out_since, last = False, None, None
     while True:
@@ -294,9 +926,36 @@ def run():
         if MAX_S and now - start >= MAX_S:
             return "max"
         keys.scan(now)
-        if keys.wait(STEP_S):
-            return "desktop-key" if desktop("the power key") else "failed: isolate"
+        ev = keys.wait(min(STEP_S, max(0.05, shown_until - now)) if shown_until else STEP_S)
         now = time.monotonic()
+        if ev == "short":
+            note = ""
+            if shown_until:              # 0.28.53-29: a short press toggles the battery screen (on -> dark)
+                panel_dark()
+                shown_until = 0
+                log("iceland-charging: power key: the battery screen off", syslog.LOG_INFO)
+            else:
+                shown_until = show()
+                last_draw = now
+        elif ev == "long":
+            if low():
+                note = "CHARGE TO %d %% TO START" % MIN_PCT
+                log("iceland-charging: the power key held, battery below %d %%: the charging mode stays" % MIN_PCT)
+                shown_until = show(note)
+                last_draw = now
+            else:
+                return "desktop-key" if desktop("the power key held %.0f s" % LONG_S) else "failed: isolate"
+        if shown_until:
+            if now >= shown_until:
+                panel_dark()
+                shown_until, note = 0, ""
+            elif now - last_draw >= 2:
+                draw(note)
+                last_draw = now
+        if now - last_tel >= TELEMETRY_S:
+            cpu_cap()           # again: a governor / thermal write may have raised it
+            telemetry()
+            last_tel = now
         c = cable()
         if c != last:
             log("iceland-charging: cable %s" % {True: "in", False: "out", None: "undecided"}[c])
@@ -307,21 +966,36 @@ def run():
             out_since = now if out_since is None else out_since
             if now - out_since >= UNPLUG_S:
                 if cable() is False:        # once more right before
-                    return "poweroff" if poweroff(now - out_since) else "failed: poweroff"
+                    return "poweroff" if poweroff("the cable is out (%.0f s)" % (now - out_since)) else "failed: poweroff"
                 out_since = None
         else:
             out_since = None
         if not seen and now - start >= NO_CABLE_S:
+            if low():
+                return "poweroff-nocable" if poweroff("no cable in %.0f s and the battery below %d %%" %
+                                                      (NO_CABLE_S, MIN_PCT)) else "failed: poweroff"
             return "desktop-nocable" if desktop("no cable in %.0f s" % NO_CABLE_S) else "failed: isolate"
+        why = sleeper.reason_awake(now, bool(shown_until), keys.down_at is not None, c)
+        sleeper.note(why)
+        if why is None:
+            r = sleeper.sleep()
+            last_tel = time.monotonic()
+            seen_after = cable()
+            if r == "event" and seen_after is True:
+                shown_until = show()             # a power key / plug wake: the battery screen (not on timer wakes)
+                last_draw = time.monotonic()
 
 
 def status():
     mode, src = dt_mode()
+    b = battery()
     print("ABL boot mode: %s (%s)" % (mode or "none (U-Boot without patch 0011)", src or "-"))
     print("cable: %s" % {True: "in", False: "out", None: "undecided"}[cable()])
-    for p, _ in panel_files():
+    print("battery: %s %%, %s, input %s W; the desktop from %d %%" %
+          (b["pct"], b["status"] or "?", "%.1f" % b["watts"] if b["watts"] is not None else "?", MIN_PCT))
+    for p in [os.path.join(x, "bl_power") for x in backlights()] + fb_blanks() + fbcons():
         print("%s = %s" % (p, rd(p, "?")))
-    print("saved panel state: %s" % ("yes" if os.path.exists(PANEL) else "no"))
+    print("saved state: %s" % ("yes" if os.path.exists(PANEL) else "no"))
 
 
 def main(argv):
@@ -332,12 +1006,14 @@ def main(argv):
         log("iceland-charging: done (%s)" % r)
         return 1 if r.startswith("failed") else 0    # a failure: systemd restarts, then OnFailure = the desktop
     if cmd == "restore":
-        panel_on()
+        restore()
         return 0
     if cmd == "status":
         status()
         return 0
-    print("usage: iceland-charging run|restore|status", file=sys.stderr)
+    if cmd == "screen":
+        return 0 if draw(" ".join(argv[2:])) else 1
+    print("usage: iceland-charging run|restore|status|screen [note]", file=sys.stderr)
     return 2
 
 

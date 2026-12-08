@@ -1,3 +1,4 @@
-common.tar, hypr.tar and kde.tar (sources of iceland-device, iceland-device-hypr and iceland-device-kde) are the
-common/, hypr/ and kde/ trees of this directory, each packed as:
+common.tar and kde.tar (sources of iceland-device and iceland-device-kde) are the common/ and kde/ trees of this
+directory, each packed as:
   tar -C <tree> --owner=0 --group=0 --exclude=__pycache__ --sort=name -cf <tree>.tar usr etc
+hypr/ is the tree of the former iceland-device-hypr package (Hyprland); since pkgrel 23 it is no longer built.

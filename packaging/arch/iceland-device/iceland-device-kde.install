@@ -8,6 +8,13 @@ post_install() {
   /usr/libexec/iceland/iceland-kde-discover write >/dev/null 2>&1 || :
   # the login screens' no-network rule (plasmalogin / sddm accounts that exist; the hook keeps it current)
   /usr/libexec/iceland/iceland-greeter-nonet sync >/dev/null 2>&1 || :
+  # 0.28.53-29: the login screen's idle helper (dim / panel off / suspend on battery; idle while a user session runs);
+  # (re)started at once on a running system
+  systemctl enable iceland-greeter-idle.service >/dev/null 2>&1 || :
+  if [ -d /run/systemd/system ] && ! systemd-detect-virt --quiet --chroot 2>/dev/null; then
+    systemctl daemon-reload >/dev/null 2>&1 || :
+    systemctl restart iceland-greeter-idle.service >/dev/null 2>&1 || :
+  fi
   # NOT here: enabling plasmalogin.service (plan phase P2 switches sddm -> plasmalogin, plm-switch.sh)
 }
 post_upgrade() {
@@ -16,6 +23,7 @@ post_upgrade() {
 pre_remove() {
   systemctl --global disable iceland-kde-defaults.service >/dev/null 2>&1 || :
   systemctl disable iceland-kde-brightness-curve.service >/dev/null 2>&1 || :
+  systemctl disable --now iceland-greeter-idle.service >/dev/null 2>&1 || :
   /usr/libexec/iceland/iceland-kde-discover remove >/dev/null 2>&1 || :
   /usr/libexec/iceland/iceland-greeter-nonet remove >/dev/null 2>&1 || :
 }

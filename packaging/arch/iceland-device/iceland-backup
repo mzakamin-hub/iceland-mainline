@@ -1,0 +1,56 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-backup (iceland-device 0.28.53-28): a PC-PULL backup of the root through btrfs send. DISABLED by default.
+#   iceland-backup status            read-only: enabled or not, the arch-root snapshots, the newest read-only one
+#   iceland-backup send [PARENT]     root + ENABLED=1 only: "btrfs send" of the newest read-only arch-root snapshot to
+#                                    STDOUT (incremental against PARENT when given, read-only and present). Nothing is
+#                                    written on the tablet: the top level is mounted read-only at /run/iceland-backup/top
+#                                    for the send and unmounted after it.
+# The PC pulls it over the existing SSH key, e.g.  ssh tablet sudo -n /usr/libexec/iceland/iceland-backup send > f.btrfs
+# (wf/gains1128/backup/pc-pull-backup.sh does that with checks). Restore = "btrfs receive" into a btrfs on the PC or on
+# the tablet, by hand; this tool never receives, deletes or rolls back anything.
+# /etc/iceland/backup.conf: ENABLED=0 (default) | 1. /home and /var are separate subvolumes and are NOT in the stream.
+# The stream holds the whole root (unit data such as /etc/machine-id, NetworkManager connections, keys): it is PRIVATE
+# and must never be published.
+set -u
+ENABLED=0
+[ -r /etc/iceland/backup.conf ] && . /etc/iceland/backup.conf
+TOP=/run/iceland-backup/top
+log() { logger -t iceland-backup "$*" 2> /dev/null; echo "iceland-backup: $*" >&2; }
+top_mount() {
+	local src
+	[ "$(findmnt -n -o FSTYPE /)" = btrfs ] || { log "the root is not btrfs"; return 1; }
+	src=$(findmnt -n -o SOURCE / | sed 's/\[.*//')
+	mkdir -p "$TOP"
+	mountpoint -q "$TOP" || mount -t btrfs -o ro,subvolid=5,noatime "$src" "$TOP" || return 1
+}
+top_umount() { mountpoint -q "$TOP" && umount "$TOP" 2> /dev/null; rmdir "$TOP" 2> /dev/null; return 0; }
+is_ro() { [ "$(btrfs property get -ts "$1" ro 2> /dev/null)" = "ro=true" ]; }
+newest() { local s; for s in $(ls -1d "$TOP"/snapshots/arch-root-* 2> /dev/null | grep -v '\.info$' | sort -r); do is_ro "$s" && { echo "$s"; return 0; }; done; return 1; }
+case "${1:-}" in
+status)
+	echo "enabled: $([ "$ENABLED" = 1 ] && echo yes || echo 'no (ENABLED=0 in /etc/iceland/backup.conf)')"
+	[ "$(id -u)" = 0 ] || { echo "(run as root for the snapshot list)"; exit 0; }
+	top_mount || exit 1
+	for s in $(ls -1d "$TOP"/snapshots/arch-root-* 2> /dev/null | grep -v '\.info$' | sort); do
+		echo "${s##*/} $(is_ro "$s" && echo ro || echo rw) $(tr '\n' ' ' < "$s.info" 2> /dev/null | cut -c1-120)"
+	done
+	n=$(newest); echo "newest read-only: ${n##*/}"
+	top_umount ;;
+send)
+	[ "$ENABLED" = 1 ] || { log "disabled (ENABLED=0 in /etc/iceland/backup.conf): nothing sent"; exit 3; }
+	[ "$(id -u)" = 0 ] || { log "run as root"; exit 2; }
+	[ -t 1 ] && { log "stdout is a terminal: redirect it (the stream is binary)"; exit 2; }
+	top_mount || exit 1
+	s=$(newest) || { log "no read-only arch-root snapshot"; top_umount; exit 1; }
+	p=""; if [ -n "${2:-}" ]; then
+		case "$2" in *[!A-Za-z0-9._-]*) log "bad parent name"; top_umount; exit 2 ;; esac
+		[ -d "$TOP/snapshots/$2" ] && is_ro "$TOP/snapshots/$2" || { log "parent $2 missing or not read-only"; top_umount; exit 1; }
+		p="-p $TOP/snapshots/$2"; fi
+	log "send ${s##*/}${2:+ (parent $2)}"
+	# shellcheck disable=SC2086
+	btrfs send $p "$s"; rc=$?
+	log "send ${s##*/} rc $rc"
+	top_umount; exit $rc ;;
+*) sed -n '3,9p' "$0"; exit 2 ;;
+esac
