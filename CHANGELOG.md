@@ -4,6 +4,16 @@ Mainline Linux for the OnePlus Pad 4 (`iceland`). Newest first. Only released or
 entries before 26 Nov 2026 (the Fedora releases from 29 Sep to 14 Nov 2026) are in the git history of this file and
 on the releases page.
 
+## 2026-12-08 - kernel q92n released; two monitors through a USB-C MST dock
+
+- Kernel q92n (`7.4.0-rc4-iceland-01008`, iceland-linux branch `iceland-7.4-rc4`, tag `q92n`): the kernel the tablet
+  runs, released with the signed Arch package `linux-iceland-q92n`, the project's public key, the optional headset
+  device tree and the source ([release](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92n)).
+- Display: DisplayPort MST. A USB-C MST dock drives two external monitors, each with its own content; the kernel
+  parameter `msm.dp_mst=0` turns MST off.
+- `packaging/arch`: iceland-device / iceland-device-kde 0.28.53-29, libssc 0.4.4.r8.g54dd13e-2,
+  iio-sensor-proxy-iceland 3.9-15, and the new iris-vaapi-iceland and iceland-pen PKGBUILDs.
+
 ## 2026-11-27 - kernel q92d released with its Arch package
 
 - Kernel q92d (`7.4.0-rc4-iceland-00827`, iceland-linux branch `iceland-7.4-rc4`, tag `q92d`): the kernel the tablet

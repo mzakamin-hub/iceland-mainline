@@ -16,7 +16,7 @@ own repositories ([Repositories](#repositories)).
 
 ## Status
 
-105 features work on the tablet. The headline:
+106 features work on the tablet. The headline:
 
 - **Display and input:** the native 3392 x 2400 panel (dual DSI + DSC) at 30-144 Hz, backlight with automatic
   brightness, touch, pen, auto-rotate, the keyboard covers, power and volume keys, Night Light.
@@ -25,7 +25,7 @@ own repositories ([Repositories](#repositories)).
 - **Audio:** all six speakers in stereo behind a protection filter, both microphones with echo cancellation,
   headphones and DisplayPort audio.
 - **Connectivity:** Wi-Fi 2.4 / 5 GHz, Bluetooth with the tablet's own address, USB host and device mode,
-  DisplayPort over USB-C.
+  DisplayPort over USB-C, two monitors through a USB-C MST dock.
 - **Power:** charging at stock's limits, the 80 / 85 % charge limit, bypass charging, the battery guard, stock's
   thermal policy, Power Saver / Balanced / Performance, suspend (s2idle) with about 0.35 %/h overnight, sleep on
   cover close.
@@ -268,7 +268,7 @@ KDE**: every step below is **manual**.
    project's packages from `packaging/arch` ([section 2](#2-build-from-source)): `iceland-device`,
    `iceland-device-kde`, `iceland-ppd`, `iceland-coexist`, `qbootctl`, `mesa-iceland` (with the `vulkan-*-iceland`
    packages), `hexagonrpc`, `libssc`, `iio-sensor-proxy-iceland`, `libcamera-iceland`, `upower-iceland`, plus
-   `iceland-firmware` and the kernel package `linux-iceland-q92d` ([section 2](#2-build-from-source)). `networkmanager-p2p` is only needed for DexHid's wireless
+   `iceland-firmware` and the kernel package `linux-iceland-q92n` ([section 2](#2-build-from-source)). `networkmanager-p2p` is only needed for DexHid's wireless
    display. Do not install `mkinitcpio`, `linux-aarch64`, `limine` or any other boot loader or UKI tool.
 2. *Unit-specific files* (manual). The sensor hub's DSP files, the sensor calibration and the Bluetooth address
    belong to one tablet: take them read-only from your own tablet's partitions. They are never published.
@@ -276,7 +276,7 @@ KDE**: every step below is **manual**.
    shim and GRUB 2.16 and the ext4 boot file system were kept, and the Arch root was unpacked into the btrfs
    subvolumes. A new image needs the same three partitions; there is no tested recipe yet for making one from
    scratch.
-4. *The kernel entry.* Installing `linux-iceland-q92d` with `iceland-coexist` present writes the kernel, its initramfs and
+4. *The kernel entry.* Installing `linux-iceland-q92n` with `iceland-coexist` present writes the kernel, its initramfs and
    device tree into the boot file system and a new BLS entry; it never changes the default entry.
 5. *Test tethered.* Write the image to the partition that holds it, then RAM-boot U-Boot (`fastboot boot
    u-boot-iceland-v7.img`) until the system reaches the Plasma Login Manager reliably. `iceland-device-kde` does not
@@ -296,20 +296,20 @@ internal partitions read-only.
 
 **Kernel.** The patch queue, its build scripts, its config and the Arch package are in
 [iceland-linux](https://github.com/mzakamin-hub/iceland-linux). The current kernel is
-[q92d](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92d) (`7.4.0-rc4-iceland-00827`, branch `iceland-7.4-rc4`, tag `q92d`, the queue on Linux `v7.4-rc4`), the
-kernel the project's tablet runs. Its release has the signed Arch package `linux-iceland-q92d-7.4.0rc4.00827.g08a7adc3c104-1-aarch64.pkg.tar.zst`
-(with `.sig`), the project's public key `iceland-project-key.asc`, the device tree variants, the source tarball and
+[q92n](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92n) (`7.4.0-rc4-iceland-01008`, branch `iceland-7.4-rc4`, tag `q92n`, the queue on Linux `v7.4-rc4`), the
+kernel the project's tablet runs. Its release has the signed Arch package `linux-iceland-q92n-7.4.0rc4.01008.g8132efa41eb1-1-aarch64.pkg.tar.zst`
+(with `.sig`), the project's public key `iceland-project-key.asc`, the optional headset device tree, the source tarball and
 `SHA256SUMS`:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 sudo pacman-key --add iceland-project-key.asc   # then: sudo pacman-key --lsign-key <its key id>
-sudo pacman -U linux-iceland-q92d-7.4.0rc4.00827.g08a7adc3c104-1-aarch64.pkg.tar.zst
+sudo pacman -U linux-iceland-q92n-7.4.0rc4.01008.g8132efa41eb1-1-aarch64.pkg.tar.zst
 ```
 
 To build it yourself, use `packaging/arch/linux-iceland/PKGBUILD` on the `iceland-7.4-rc4` branch: its header
 describes the cross build on a PC (`scripts/prepare.sh` + `kbuild.sh`, then `makepkg` in an aarch64 container) and
-the native `makepkg` build on an aarch64 Arch system. Each queue has its own package name (`linux-iceland-q92d`), so
+the native `makepkg` build on an aarch64 Arch system. Each queue has its own package name (`linux-iceland-q92n`), so
 kernels install side by side.
 
 **Packages.** Build `packaging/arch/*` in an Arch Linux ARM aarch64 environment. On an x86 PC a container works,
@@ -327,7 +327,7 @@ podman run --rm -it --arch arm64 -v "$PWD":/src localhost/alarm:base
 
 - Some sources are not in the repository (release tarballs, `iceland-device`'s tar files): each package's
   `SOURCES-NOT-STAGED.txt` lists them with size and sha256, `iceland-device/MAKE-TARS.txt` says how to make the
-  three tar files.
+  two tar files.
 - Sign with **your own** key (`makepkg --sign`, `GPGKEY` in `makepkg.conf`) and make a signed repository:
   `repo-add -s -v iceland-local.db.tar.zst *.pkg.tar.zst`.
 - `iceland-firmware` is in its own repository ([iceland-firmware](https://github.com/mzakamin-hub/iceland-firmware),
