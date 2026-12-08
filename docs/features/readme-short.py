@@ -79,6 +79,7 @@ SHORT = {
 "CPU latency request follows the USB cable": "Without a USB cable the CPUs reach deep idle.",
 "USB host / OTG and hubs": "Keyboards, mice, USB sticks and hubs work on the USB-C port.",
 "DisplayPort over USB-C": "An external monitor works over USB-C DisplayPort.",
+"Two monitors through a USB-C MST dock": "A USB-C MST dock drives two external monitors, each with its own content.",
 # Power & charging
 "Battery level, voltage, current, temperature, health": "Battery level and health are shown correctly in the desktop.",
 "Battery power reading (power_now)": "The battery power reading is right, so the time remaining is right.",
