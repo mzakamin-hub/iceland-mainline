@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# /usr/libexec/iceland/iio-sensor-proxy-resume-restart (iio-sensor-proxy-iceland), run by
+# iio-sensor-proxy-iceland-resume.service only while /etc/iceland/sensor-proxy-restart-on-resume exists (A/B switch).
+# Waits up to 60 s for the proxy to be active again (iceland-ssc-resume.service queues its start with --no-block and
+# its ExecStartPre waits for the sensor hub), then restarts it once. A proxy that is not running is left alone.
+# Each run leaves one line in /run/iceland/sensor-proxy-resume-restart.log for the test.
+i=0
+st=$(systemctl is-active iio-sensor-proxy.service)
+while [ "$st" != active ] && [ $i -lt 60 ]; do
+	sleep 1
+	i=$((i + 1))
+	st=$(systemctl is-active iio-sensor-proxy.service)
+done
+mkdir -p /run/iceland
+echo "$(date +%s) proxy=$st waited=${i}s action=$([ "$st" = active ] && echo try-restart || echo none)" \
+	>> /run/iceland/sensor-proxy-resume-restart.log
+[ "$st" = active ] || exit 0
+exec systemctl --no-block try-restart iio-sensor-proxy.service

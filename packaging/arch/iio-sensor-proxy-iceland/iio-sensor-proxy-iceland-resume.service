@@ -1,0 +1,20 @@
+# iio-sensor-proxy-iceland: /usr/lib/systemd/system/iio-sensor-proxy-iceland-resume.service
+# A/B TEST SWITCH, OFF BY DEFAULT: restart iio-sensor-proxy once after every resume, only while the flag file
+# /etc/iceland/sensor-proxy-restart-on-resume exists (without it the condition skips the unit at once).
+# Idea from tb323fu-linux (Joonhoe Kim, commits 30653a253f2d / aaf8a06fa45c, https://github.com/joonhoekim/tb323fu-linux):
+# its sleep hook restarts the proxy after a resume while the clients stay connected, and they claim again at once.
+# Not a system-sleep hook here: a proxy started inside systemd-suspend, before hexagonrpcd is back, left the
+# accelerometer 0/3 (iceland-device 0.28-3, kit 144). Like iceland-ssc-resume.service (iceland-device) this runs after
+# the resume, outside the suspend transaction, and after that unit has queued hexagonrpcd and the proxy again.
+[Unit]
+Description=Restart iio-sensor-proxy after a resume (A/B test switch, off by default)
+After=suspend.target iceland-ssc-resume.service
+ConditionPathExists=/etc/iceland/sensor-proxy-restart-on-resume
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+ExecStart=/usr/libexec/iceland/iio-sensor-proxy-resume-restart
+
+[Install]
+WantedBy=suspend.target

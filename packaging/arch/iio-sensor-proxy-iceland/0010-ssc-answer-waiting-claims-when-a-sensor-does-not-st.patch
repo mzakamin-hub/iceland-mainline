@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Iceland packaging <packaging@iceland.invalid>
+Date: Sat, 28 Nov 2026 12:00:00 +0200
+Subject: [PATCH 10/10] ssc: answer the waiting claims when a sensor does not
+ start
+
+A claim that starts a sensor is answered at its first reading. When the
+open failed (libssc gives up when the sensor hub never confirms it), the
+claims stayed unanswered until the clients' D-Bus timeout, the clients
+stayed registered, and their next claim was a no-op: the sensor was not
+tried again until every client released it.
+
+The SSC drivers now report a failed open (driver_polling_start_failed());
+driver_set_polling() hands it, once the polling change has returned, to
+the daemon, which answers the waiting claims with an error and forgets
+their clients, so they can claim again and start the sensor anew. Clients
+whose claim was answered before (claimed before the sensor appeared) stay,
+and a new claim of theirs - or of anyone - starts the sensor again.
+
+Idea and D-Bus semantics from Project-SunUEFI (slwyts), commit
+6f918d093f92763461c9609cb565a8a833e82bb6, "fix(sensors): SensorProxy 100%
+CPU when a sensor never answers", file
+patches/piano-sensors/5/iio-sensor-proxy/ssc-report-polling-failure.patch
+(https://github.com/slwyts/Project-SunUEFI/commit/6f918d093f92763461c9609cb565a8a833e82bb6).
+Re-implemented for the serialised synchronous drivers of patches 0006 /
+0007 here: that patch targets plain 3.9 and moves the SSC drivers to the
+asynchronous libssc open, which conflicts with 0004 / 0006 / 0007. Left
+out: its 10 s first-reading timeout (the hub's on-change device_orient
+and light sensors may legitimately stay silent longer; libssc now bounds
+the open itself, see libssc 0001-bound-sensor-open). The 100% CPU itself
+was libssc's busy wait in its *_sync() calls, fixed in that libssc patch.
+---
+diff --git a/src/drivers.h b/src/drivers.h
+index 4ea237d..5b3765a 100644
+--- a/src/drivers.h
++++ b/src/drivers.h
+@@ -50,6 +50,9 @@ typedef struct {
+ typedef void (*ReadingsUpdateFunc) (SensorDevice *sensor_device,
+ 				    gpointer      readings,
+ 				    gpointer      user_data);
++typedef void (*PollingFailedFunc) (SensorDevice *sensor_device,
++				   const char   *message,
++				   gpointer      user_data);
+ 
+ 
+ typedef struct {
+@@ -76,6 +79,11 @@ struct SensorDevice {
+ 	gboolean             polling_wanted;
+ 	gboolean             polling_busy;
+ 	gboolean             closing;
++
++	/* A polling start that failed, see driver_polling_start_failed() */
++	PollingFailedFunc    polling_failed;
++	gboolean             polling_start_failed;
++	char                *polling_error;
+ };
+ 
+ /*
+@@ -96,6 +104,20 @@ driver_drop_readings (SensorDevice *sensor_device,
+ {
+ }
+ 
++/*
++ * A driver whose sensor did not start (its open failed, e.g. libssc's open deadline passed) says so
++ * from its set_polling(). driver_set_polling() hands it to the polling_failed callback once the
++ * polling change has returned, so the claims that wait for a first reading are answered.
++ */
++static inline void
++driver_polling_start_failed (SensorDevice *sensor_device,
++			     const GError *error)
++{
++	sensor_device->polling_start_failed = TRUE;
++	g_free (sensor_device->polling_error);
++	sensor_device->polling_error = g_strdup (error && error->message ? error->message : "Sensor did not start");
++}
++
+ static inline gboolean
+ driver_discover (SensorDriver *driver,
+ 		 GUdevDevice  *device)
+@@ -165,13 +187,25 @@ driver_set_polling (SensorDevice *sensor_device,
+ 	sensor_device->polling_busy = TRUE;
+ 	do {
+ 		state = sensor_device->polling_wanted;
++		if (state)
++			sensor_device->polling_start_failed = FALSE;
+ 		if (driver->set_polling)
+ 			driver->set_polling (sensor_device, state);
+ 	} while (state != sensor_device->polling_wanted);
+ 	sensor_device->polling_busy = FALSE;
+ 
+-	if (sensor_device->closing)
++	if (sensor_device->closing) {
+ 		driver_close_now (sensor_device);
++		return;
++	}
++
++	if (sensor_device->polling_start_failed && sensor_device->polling_wanted &&
++	    sensor_device->polling_failed) {
++		g_autofree char *message = g_steal_pointer (&sensor_device->polling_error);
++
++		sensor_device->polling_failed (sensor_device, message ? message : "Sensor did not start",
++					       sensor_device->user_data);
++	}
+ }
+ 
+ static inline void
+@@ -180,6 +214,7 @@ driver_close_now (SensorDevice *sensor_device)
+ 	SensorDriver *driver = sensor_device->drv;
+ 
+ 	g_clear_pointer (&sensor_device->name, g_free);
++	g_clear_pointer (&sensor_device->polling_error, g_free);
+ 	g_return_if_fail (driver->close);
+ 	driver->close (sensor_device);
+ }
+diff --git a/src/drv-ssc-accel.c b/src/drv-ssc-accel.c
+index b14b439..6c6dfe7 100644
+--- a/src/drv-ssc-accel.c
++++ b/src/drv-ssc-accel.c
+@@ -241,6 +241,7 @@ ssc_accelerometer_set_polling (SensorDevice *sensor_device, gboolean state)
+ 			g_warning ("Opening SSC accelerometer sensor failed: %s", error->message);
+ 			/* not open: the next claim tries again */
+ 			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			driver_polling_start_failed (sensor_device, error);
+ 			return;
+ 		}
+ 	} else {
+diff --git a/src/drv-ssc-compass.c b/src/drv-ssc-compass.c
+index b4ffafb..4a1632c 100644
+--- a/src/drv-ssc-compass.c
++++ b/src/drv-ssc-compass.c
+@@ -98,6 +98,7 @@ ssc_compass_set_polling (SensorDevice *sensor_device, gboolean state)
+ 			g_warning ("Opening SSC compass sensor failed: %s", error->message);
+ 			/* not open: the next claim tries again */
+ 			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			driver_polling_start_failed (sensor_device, error);
+ 		}
+ 	} else {
+ 		if (!drv_data->measurement_id)
+diff --git a/src/drv-ssc-light.c b/src/drv-ssc-light.c
+index 5159732..313d34f 100644
+--- a/src/drv-ssc-light.c
++++ b/src/drv-ssc-light.c
+@@ -139,6 +139,7 @@ ssc_light_set_polling (SensorDevice *sensor_device, gboolean state)
+ 			g_warning ("Opening SSC light sensor failed: %s", error->message);
+ 			/* not open: the next claim tries again */
+ 			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			driver_polling_start_failed (sensor_device, error);
+ 		}
+ 	} else {
+ 		if (!drv_data->measurement_id)
+diff --git a/src/drv-ssc-proximity.c b/src/drv-ssc-proximity.c
+index 9a29fec..181895f 100644
+--- a/src/drv-ssc-proximity.c
++++ b/src/drv-ssc-proximity.c
+@@ -98,6 +98,7 @@ ssc_proximity_set_polling (SensorDevice *sensor_device, gboolean state)
+ 			g_warning ("Opening SSC proximity sensor failed: %s", error ? error->message : "UNKNOWN");
+ 			/* not open: the next claim tries again */
+ 			g_clear_signal_handler (&drv_data->measurement_id, drv_data->sensor);
++			driver_polling_start_failed (sensor_device, error);
+ 			return;
+ 		}
+ 	} else {
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 47d07aa..74eb5a2 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -645,6 +645,45 @@ complete_claims_of (SensorData *data,
+ 	}
+ }
+ 
++/*
++ * A sensor that did not start (libssc gives up when the sensor hub does not confirm the open) answers
++ * the claims that wait for its first reading with an error and forgets the clients that made them, so
++ * they can claim it again and start it anew. Before, they waited for a reading that never came, and
++ * their next claim was a no-op. Clients whose claim was answered earlier (they claimed before the
++ * sensor appeared, or claimed again) stay: a new claim of theirs starts the sensor again.
++ */
++static void
++sensor_polling_failed (SensorDevice *sensor_device,
++		       const char   *message,
++		       gpointer      user_data)
++{
++	SensorData *data = user_data;
++	DriverType type = sensor_device->drv->type;
++	GPtrArray *delayed = data->sensor_startup_dbus_invocations_delayed[type];
++	g_autofree GDBusMethodInvocation **invocations = NULL;
++	gsize n_invocations = 0, i;
++
++	g_warning ("The %s did not start (%s), answering %u waiting claim(s) with an error",
++		   driver_type_to_str (type), message, delayed ? delayed->len : 0);
++
++	if (delayed && delayed->len > 0) {
++		invocations = (GDBusMethodInvocation **) g_ptr_array_steal (delayed, &n_invocations);
++		for (i = 0; i < n_invocations; i++) {
++			const char *sender = g_dbus_method_invocation_get_sender (invocations[i]);
++
++			if (!g_object_get_data (G_OBJECT (invocations[i]), "iceland-existing-claim"))
++				g_hash_table_remove (data->clients[type], sender);
++			g_dbus_method_invocation_return_error (invocations[i], G_DBUS_ERROR,
++							       G_DBUS_ERROR_FAILED, "%s", message);
++		}
++	}
++
++	if (data->sensor_startup_dbus_event_delayed[type]) {
++		data->sensor_startup_dbus_event_delayed[type] = FALSE;
++		send_driver_changed_dbus_event (data, type);
++	}
++}
++
+ static void
+ client_release (SensorData            *data,
+ 		const char            *sender,
+@@ -755,6 +794,21 @@ handle_generic_method_call (SensorData            *data,
+ 	if (g_str_has_prefix (method_name, "Claim")) {
+ 		watch_id = GPOINTER_TO_UINT (g_hash_table_lookup (ht, sender));
+ 		if (watch_id > 0) {
++			SensorDevice *claimed = driver_type_exists (data, driver_type) ?
++						DEVICE_FOR_TYPE(driver_type) : NULL;
++
++			/* its sensor did not start: a new claim starts it again */
++			if (claimed && claimed->polling_start_failed &&
++			    !claimed->polling_busy && !claimed->closing) {
++				g_debug ("Sender '%s' claims the %s again after it did not start, starting it",
++					 sender, driver_type_to_str (driver_type));
++				g_object_set_data (G_OBJECT (invocation), "iceland-existing-claim",
++						   GINT_TO_POINTER (1));
++				g_ptr_array_add (data->sensor_startup_dbus_invocations_delayed[driver_type],
++						 invocation);
++				driver_set_polling (claimed, TRUE);
++				return;
++			}
+ 			g_debug ("Sender '%s' already claimed device, no-op", sender);
+ 			g_dbus_method_invocation_return_value (invocation, NULL);
+ 			return;
+@@ -775,8 +829,8 @@ handle_generic_method_call (SensorData            *data,
+ 		if (driver_type_exists (data, driver_type)) {
+ 			SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+ 
+-			/* No other clients for this sensor? Start it */
+-			if (g_hash_table_size (ht) == 1) {
++			/* No other clients for this sensor, or its last start failed? Start it */
++			if (g_hash_table_size (ht) == 1 || sensor_device->polling_start_failed) {
+ 				/* Return the dbus invocation only after we receive the first
+ 				 * reading from the sensor, so that the client has a valid
+ 				 * measurement to work with right after calling Claim(). */
+@@ -1018,6 +1072,7 @@ setup_sensors (SensorData *data)
+ 			continue;
+ 		}
+ 
++		sensor_device->polling_failed = sensor_polling_failed;
+ 		DEVICE_FOR_TYPE(i) = sensor_device;
+ 	}
+ 
+@@ -1374,6 +1429,7 @@ sensor_changes (GUdevClient *client,
+ 				if (sensor_device) {
+ 					GHashTable *ht;
+ 
++					sensor_device->polling_failed = sensor_polling_failed;
+ 					UDEV_DEVICE_FOR_TYPE(driver->type) = g_object_ref (device);
+ 					DEVICE_FOR_TYPE(driver->type) = sensor_device;
+ 					DRIVER_FOR_TYPE(driver->type) = (SensorDriver *) driver;
