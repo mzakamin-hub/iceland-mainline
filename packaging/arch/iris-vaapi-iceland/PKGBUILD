@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Arch Linux ARM port of the Fedora iris-vaapi 0.2.0^20261023git9852479-1.iceland1 package (published release
+# iris-vaapi-0.2.0-1.iceland1): upstream CFM880/iris-vaapi 9852479 + our two re-implemented HFI gen2 patches.
+# pkgrel 2 (28 Nov 2026): + 0003 AV1 Main 8-bit (VAProfileAV1Profile0, only with IRIS_VAAPI_AV1=1); the OBU rebuild is an MIT C port of radxa-pkg/qcom-va-driver a6cc17b.
+# VA-API decode driver on top of the stateful Iris V4L2 decoder: gives VA-API to Firefox (FFmpeg vaapi hwaccel), mpv
+# --hwdec=vaapi (zero copy) and VA-API builds of Chrome / Electron. ALARM's Chromium itself uses V4L2 directly.
+pkgname=iris-vaapi-iceland
+_commit=9852479288b088699ae0c0b4c848dbda58bf7391
+_short=9852479
+pkgver=0.2.0.r20261023.g9852479
+pkgrel=2
+pkgdesc="VA-API decode driver for the Qualcomm Iris V4L2 video decoder (OnePlus Pad 4 build)"
+arch=(aarch64)
+url="https://github.com/CFM880/iris-vaapi"
+license=(GPL-2.0-or-later MIT)
+depends=(libva vulkan-icd-loader glibc)
+makedepends=(vulkan-headers)
+optdepends=('libva-utils: vainfo')
+provides=(iris-vaapi libva-driver)
+conflicts=(iris-vaapi)
+backup=()
+# git archive --prefix=iris-vaapi-$_commit/ $_commit | gzip -n (upstream has no release tarballs; = the Fedora Source0)
+source=("iris-vaapi-${_short}.tar.gz"
+        0001-decode-skip-capture-pictures-without-a-client-timest.patch
+        0002-vaapi-report-YUV420-for-the-10-bit-profiles-too.patch
+        0003-codec-add-AV1-Main-8-bit-decoding-VAProfileAV1Profil.patch
+        55-iris-vaapi.conf
+        70-iris-vaapi-dmaheap.rules
+        iris-vaapi-modprobe.conf
+        README.iceland)
+sha256sums=('85934ff7fbe29e54dbd587e4c9bcdcdb931d46624814d7dba7a5778605015e36'
+            '6b5e1b66b0522de79fa8ec622f5567162d6a5a5997446aa5e074a76098e01bc7'
+            '3bf483968daef889675cb2b1a353408c0b2b6b67776aed77bc785f7b71ae43fe'
+            'e1f57a2da00d62ca0ca7b75f5de77b96a2c059767a8a76fe0f0ed3431b7b0d81'
+            'cc2243e00ab8e95559b20dc52cbdc705240d1812716117f0b4f36a315ee57e10'
+            'c5389749e4f562625041956c8a1adea91a35d4d980efbee83a4f628933ef99ab'
+            'f73eb847cf619acdef4f0bf154d48e8d8616f2b2038382c159a0f57e510c8554'
+            'fe091aa5f2db258fcb07bbc01d3d2e642bb23273da352e6d4ff12e71c08dcdb6')
+install=iris-vaapi-iceland.install
+
+prepare() {
+  cd "iris-vaapi-${_commit}"
+  patch -Np1 -i ../0001-decode-skip-capture-pictures-without-a-client-timest.patch
+  patch -Np1 -i ../0002-vaapi-report-YUV420-for-the-10-bit-profiles-too.patch
+  patch -Np1 -i ../0003-codec-add-AV1-Main-8-bit-decoding-VAProfileAV1Profil.patch
+}
+
+build() {
+  cd "iris-vaapi-${_commit}"
+  make CC=gcc CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" build/vpu_drv_video.so \
+    build/test_va build/test_va_decode build/test_va_stress build/test_va_vp9
+}
+
+check() {
+  cd "iris-vaapi-${_commit}"
+  # upstream's hardware-independent unit tests (H.264 / HEVC parsers, slice rewrite, platform, codec, VP9, surfaces)
+  make CC=gcc CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" check
+}
+
+package() {
+  cd "iris-vaapi-${_commit}"
+  install -Dm0755 build/vpu_drv_video.so "$pkgdir/usr/lib/dri/vpu_drv_video.so"
+  ln -s vpu_drv_video.so "$pkgdir/usr/lib/dri/iris_drv_video.so"
+  # libva maps the msm render node to msm_drv_video.so; with this link no LIBVA_DRIVER_NAME is needed either
+  ln -s vpu_drv_video.so "$pkgdir/usr/lib/dri/msm_drv_video.so"
+  install -Dm0644 ../55-iris-vaapi.conf "$pkgdir/usr/lib/environment.d/55-iris-vaapi.conf"
+  install -Dm0644 ../70-iris-vaapi-dmaheap.rules "$pkgdir/usr/lib/udev/rules.d/70-iris-vaapi-dmaheap.rules"
+  install -Dm0644 ../iris-vaapi-modprobe.conf "$pkgdir/usr/lib/modprobe.d/iris-vaapi.conf"
+  local t
+  for t in test_va test_va_decode test_va_stress test_va_vp9; do
+    install -Dm0755 "build/$t" "$pkgdir/usr/lib/iris-vaapi/$t"
+  done
+  install -Dm0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+  # MIT notice of the radxa-derived AV1 code (also kept in the source file header)
+  sed -n '/^ \* Copyright (c) 2026 libva-v4l2/,/^ \* SOFTWARE\./p' src/codec/av1/av1_codec.c | sed 's/^ \* \{0,1\}//' \
+    > "$pkgdir/usr/share/licenses/$pkgname/LICENSE.MIT-qcom-va-driver-av1"
+  install -Dm0644 README.md ../README.iceland docs/chromium-integration.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

@@ -1,0 +1,3 @@
+# Sources of iris-vaapi-iceland that are NOT in this repository: file, size, sha256.
+# iris-vaapi-9852479.tar.gz = git -C <CFM880/iris-vaapi clone> archive --prefix=iris-vaapi-9852479288b088699ae0c0b4c848dbda58bf7391/ 9852479288b088699ae0c0b4c848dbda58bf7391 | gzip -n
+iris-vaapi-9852479.tar.gz	507425	85934ff7fbe29e54dbd587e4c9bcdcdb931d46624814d7dba7a5778605015e36

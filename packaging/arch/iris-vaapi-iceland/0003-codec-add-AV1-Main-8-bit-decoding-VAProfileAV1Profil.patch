@@ -1,0 +1,1679 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzak <mzak.amin@gmail.com>
+Date: Sat, 28 Nov 2026 09:34:57 +0200
+Subject: [PATCH 3/3] codec: add AV1 Main 8-bit decoding (VAProfileAV1Profile0)
+
+VA-API clients hand AV1 over as parsed picture parameters plus raw tile
+data, while the Iris stateful decoder (V4L2_PIX_FMT_AV1) parses OBUs.
+Rebuild one temporal unit per picture: temporal delimiter, a sequence
+header when it changes, and one frame OBU with all tiles in one group.
+
+VA omits refresh_frame_flags, so map VA surfaces to the firmware's eight
+reference slots ourselves and write every picture as shown (AV1 has no
+display reordering, so each picture completes without further input).
+When all eight slots are still referenced, defer the picture's reference
+installation and replay it as NOSHOW once the next reference map frees a
+slot; the kernel recycles NOSHOW CAPTURE buffers. Accept Chromium's
+data-before-tile-parameters order. Main 8-bit 4:2:0 to NV12 only; 10-bit,
+film grain and large-scale tiles are refused.
+
+The profile is offered only with IRIS_VAAPI_AV1=1 (default off) until it
+has passed on the tablet. VPU_AV1_DUMP=<file> writes the rebuilt OBU
+stream for comparison with dav1d.
+
+The reconstruction (src/codec/av1/av1_codec.c, MIT) is a C port of
+src/av1.cpp and the AV1 buffer pairing of src/backend.cpp in
+radxa-pkg/qcom-va-driver, commit a6cc17ba7ce3 "feat(decoder): add AV1
+Main decoding" by Xilin Wu <sophon@radxa.com> (Copyright (c) 2026
+libva-v4l2 contributors, MIT licence kept in the file).
+
+Host check: an FFmpeg 6.1 av1 vaapi-hwaccel run through a capture-only
+VA driver around this module, the rebuilt OBU stream decoded with dav1d
+matches dav1d on the original for five synthetic SVT-AV1 / libaom clips
+(360p..1080p, 1x1 / 2x2 / 4x1 tiles, hidden frames, reference replays).
+
+Link: https://github.com/radxa-pkg/qcom-va-driver/commit/a6cc17ba7ce313bf94c0b260404a1408d937fe2b
+Signed-off-by: mzak <mzak.amin@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile                   |    7 +-
+ src/codec/av1/av1_codec.c  | 1239 ++++++++++++++++++++++++++++++++++++
+ src/codec/codec.c          |    3 +
+ src/codec/codec_internal.h |    1 +
+ src/codec/types.h          |    2 +
+ src/decode/decode.c        |   31 +-
+ src/platform/platform.c    |    8 +-
+ src/platform/qcom/iris.c   |    9 +-
+ src/vaapi/vaapi_config.c   |    8 +
+ test/codec/test_codec.c    |  121 +++-
+ 10 files changed, 1421 insertions(+), 8 deletions(-)
+ create mode 100644 src/codec/av1/av1_codec.c
+
+diff --git a/Makefile b/Makefile
+index 8493904..1228827 100644
+--- a/Makefile
++++ b/Makefile
+@@ -21,7 +21,8 @@ CODEC_CORE_OBJ = $(BUILD)/codec.o
+ H264_CODEC_OBJ = $(BUILD)/h264_codec.o
+ HEVC_CODEC_OBJ = $(BUILD)/hevc_codec.o
+ VP9_CODEC_OBJ = $(BUILD)/vp9_codec.o
+-CODEC_OBJS = $(CODEC_CORE_OBJ) $(H264_CODEC_OBJ) $(HEVC_CODEC_OBJ) $(VP9_CODEC_OBJ)
++AV1_CODEC_OBJ = $(BUILD)/av1_codec.o
++CODEC_OBJS = $(CODEC_CORE_OBJ) $(H264_CODEC_OBJ) $(HEVC_CODEC_OBJ) $(VP9_CODEC_OBJ) $(AV1_CODEC_OBJ)
+ H264_OBJ = $(BUILD)/h264_params.o
+ HEVC_OBJ = $(BUILD)/hevc_params.o
+ HEVC_REWRITE_OBJ = $(BUILD)/hevc_slice_rewrite.o
+@@ -146,6 +147,10 @@ $(VP9_CODEC_OBJ): src/codec/vp9/vp9_codec.c src/codec/codec.h src/codec/codec_in
+ 	@mkdir -p $(BUILD)
+ 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/vp9/vp9_codec.c
+ 
++$(AV1_CODEC_OBJ): src/codec/av1/av1_codec.c src/codec/codec.h src/codec/codec_internal.h
++	@mkdir -p $(BUILD)
++	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/codec/av1/av1_codec.c
++
+ $(VK_COPY_OBJ): src/vk_copy.c src/vk_copy.h
+ 	@mkdir -p $(BUILD)
+ 	$(CC) $(CFLAGS) -g -fPIC $(CPPFLAGS) -Isrc -c -o $@ src/vk_copy.c
+diff --git a/src/codec/av1/av1_codec.c b/src/codec/av1/av1_codec.c
+new file mode 100644
+index 0000000..73685e2
+--- /dev/null
++++ b/src/codec/av1/av1_codec.c
+@@ -0,0 +1,1239 @@
++// SPDX-License-Identifier: MIT
++/*
++ * AV1 Main (8-bit 4:2:0) for a stateful V4L2 decoder: rebuild the OBU
++ * temporal unit (temporal delimiter, sequence header, one frame OBU) from the
++ * VA picture parameters and the raw tile data, because VA-API clients hand
++ * over parsed headers plus tiles only, while the Iris firmware parses OBUs.
++ *
++ * C port of src/av1.cpp (and the AV1 buffer pairing of src/backend.cpp) of
++ * radxa-pkg/qcom-va-driver, commit a6cc17ba7ce3 "feat(decoder): add AV1 Main
++ * decoding" by Xilin Wu <sophon@radxa.com>, tree ee8622c18e59 (17 Nov 2026).
++ * Ported to the iris-vaapi codec-ops interface for the OnePlus Pad 4 build by
++ * the iceland project with Claude Opus 5.5; the reconstruction logic,
++ * the VA-surface-to-firmware-slot mapping and the deferred NOSHOW reference
++ * installation are radxa's.
++ *
++ * Copyright (c) 2026 libva-v4l2 contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "codec/codec_internal.h"
++
++#define AV1_KEY_FRAME 0
++#define AV1_INTRA_ONLY 2
++#define AV1_SWITCH_FRAME 3
++#define AV1_PRIMARY_NONE 7
++#define AV1_MAX_TILES 512
++#define AV1_HEADER_MAX 4096
++
++struct av1_tile {
++	unsigned int row, column;
++	size_t offset, size;	/* into av1_picture.data */
++};
++
++struct av1_picture {
++	VADecPictureParameterBufferAV1 params;
++	int has_params;
++	struct av1_tile tiles[AV1_MAX_TILES];
++	unsigned int n_tiles;
++	uint8_t *data;
++	size_t data_len, data_cap;
++	/* Tile parameters waiting for their slice data buffer. */
++	VASliceParameterBufferAV1 pending[AV1_MAX_TILES];
++	unsigned int n_pending;
++	/* Chromium submits the data buffer before the tile parameters. */
++	uint8_t *deferred;
++	size_t deferred_len, deferred_cap;
++	int has_deferred;
++};
++
++struct av1_reference {
++	VASurfaceID surface;
++	VADecPictureParameterBufferAV1 params;
++};
++
++struct av1_state {
++	uint8_t sequence[64];
++	size_t sequence_len;	/* 0: no sequence header sent in this session */
++	struct av1_reference refs[8];
++	struct av1_picture *pending_reference;	/* owned */
++};
++
++struct av1_codec {
++	unsigned int width, height;
++	struct av1_picture picture;
++	struct av1_state state;
++	struct av1_state next;	/* built by build_access_unit, committed at finish */
++	int next_valid;
++	uint8_t *au;
++	size_t au_len, au_cap;
++};
++
++/* ---- bit writer ------------------------------------------------------- */
++
++struct av1_bits {
++	uint8_t bytes[AV1_HEADER_MAX];
++	unsigned int position;
++	int error;
++};
++
++static unsigned int log2_ceil(unsigned int n)
++{
++	unsigned int bits = 0;
++
++	for (unsigned int v = n - 1; v; v >>= 1)
++		bits++;
++	return bits;
++}
++
++static unsigned int tile_log2(unsigned int block, unsigned int target)
++{
++	unsigned int bits = 0;
++
++	while ((block << bits) < target)
++		bits++;
++	return bits;
++}
++
++static void put_bit(struct av1_bits *b, unsigned int value)
++{
++	if (b->position >= AV1_HEADER_MAX * 8) {
++		b->error = -E2BIG;
++		return;
++	}
++	if (!(b->position & 7))
++		b->bytes[b->position >> 3] = 0;
++	b->bytes[b->position >> 3] |= (value & 1) << (7 - (b->position & 7));
++	b->position++;
++}
++
++static void put_bits(struct av1_bits *b, uint32_t value, unsigned int count)
++{
++	if (count > 32 || (count < 32 && value >= (UINT64_C(1) << count))) {
++		b->error = -EINVAL;
++		return;
++	}
++	for (unsigned int i = count; i; i--)
++		put_bit(b, value >> (i - 1));
++}
++
++static void put_signed(struct av1_bits *b, int value, unsigned int count)
++{
++	if (!count || count >= 32 || value < -(1 << (count - 1)) ||
++	    value >= (1 << (count - 1))) {
++		b->error = -EINVAL;
++		return;
++	}
++	put_bits(b, (uint32_t)value & ((1U << count) - 1), count);
++}
++
++static void put_ns(struct av1_bits *b, unsigned int value, unsigned int count)
++{
++	unsigned int width, cutoff;
++
++	if (!count || value >= count) {
++		b->error = -EINVAL;
++		return;
++	}
++	width = log2_ceil(count);
++	cutoff = (1U << width) - count;
++	if (!width)
++		return;
++	if (value < cutoff)
++		put_bits(b, value, width - 1);
++	else
++		put_bits(b, value + cutoff, width);
++}
++
++static void put_subexp(struct av1_bits *b, unsigned int value, unsigned int count)
++{
++	unsigned int base = 0;
++
++	for (unsigned int i = 0;; i++) {
++		unsigned int width = i ? i + 2 : 3, step = 1U << width;
++		int more;
++
++		if (count <= base + 3 * step) {
++			put_ns(b, value - base, count - base);
++			return;
++		}
++		more = value >= base + step;
++		put_bit(b, more);
++		if (!more) {
++			put_bits(b, value - base, width);
++			return;
++		}
++		base += step;
++	}
++}
++
++static void put_align(struct av1_bits *b)
++{
++	while (b->position & 7)
++		put_bit(b, 0);
++}
++
++static size_t bits_finish(struct av1_bits *b, int trailing)
++{
++	if (trailing)
++		put_bit(b, 1);
++	put_align(b);
++	return b->position >> 3;
++}
++
++/* ---- headers ------------------------------------------------------------ */
++
++static size_t sequence_header(const VADecPictureParameterBufferAV1 *p,
++			      unsigned int width, unsigned int height,
++			      uint8_t out[64], int *error)
++{
++	struct av1_bits b = {0};
++	unsigned int width_bits = log2_ceil(width), height_bits = log2_ceil(height);
++	unsigned int level;
++	size_t len;
++
++	put_bits(&b, 0, 3);	/* Main profile; full header even for stills. */
++	put_bit(&b, p->seq_info_fields.fields.still_picture);
++	put_bit(&b, 0);		/* reduced_still_picture_header */
++	put_bit(&b, 0);		/* no timing info: VA supplies none */
++	put_bit(&b, 0);		/* initial_display_delay_present_flag */
++	put_bits(&b, 0, 5);	/* one operating point */
++	put_bits(&b, 0, 12);
++	level = width * height <= 2359296 ? 9 : width * height <= 8912896 ? 13 : 17;
++	put_bits(&b, level, 5);	/* Main tier, level for the configured size */
++	put_bit(&b, 0);
++	put_bits(&b, width_bits - 1, 4);
++	put_bits(&b, height_bits - 1, 4);
++	put_bits(&b, width - 1, width_bits);
++	put_bits(&b, height - 1, height_bits);
++	put_bit(&b, 0);		/* frame ids replaced by our slot mapping */
++	put_bit(&b, p->seq_info_fields.fields.use_128x128_superblock);
++	put_bit(&b, p->seq_info_fields.fields.enable_filter_intra);
++	put_bit(&b, p->seq_info_fields.fields.enable_intra_edge_filter);
++	put_bit(&b, p->seq_info_fields.fields.enable_interintra_compound);
++	put_bit(&b, p->seq_info_fields.fields.enable_masked_compound);
++	put_bit(&b, 1);		/* enable_warped_motion; chosen per picture */
++	put_bit(&b, p->seq_info_fields.fields.enable_dual_filter);
++	put_bit(&b, p->seq_info_fields.fields.enable_order_hint);
++	if (p->seq_info_fields.fields.enable_order_hint) {
++		put_bit(&b, p->seq_info_fields.fields.enable_jnt_comp);
++		put_bit(&b, 1);	/* enable_ref_frame_mvs; chosen per picture */
++	}
++	put_bit(&b, 1);		/* screen content tools: select per picture */
++	put_bit(&b, 1);		/* integer mv: select per picture */
++	if (p->seq_info_fields.fields.enable_order_hint)
++		put_bits(&b, p->order_hint_bits_minus_1, 3);
++	put_bit(&b, 1);		/* enable_superres */
++	put_bit(&b, p->seq_info_fields.fields.enable_cdef);
++	put_bit(&b, 1);		/* enable_restoration */
++	put_bit(&b, p->bit_depth_idx == 1);	/* high_bitdepth */
++	put_bit(&b, 0);		/* mono_chrome */
++	put_bit(&b, 1);		/* color_description_present_flag */
++	put_bits(&b, 2, 8);	/* primaries / transfer: unspecified */
++	put_bits(&b, 2, 8);
++	put_bits(&b, p->matrix_coefficients, 8);
++	put_bit(&b, p->seq_info_fields.fields.color_range);
++	put_bits(&b, 0, 2);	/* chroma_sample_position: not in the VA ABI */
++	put_bit(&b, 1);		/* separate_uv_delta_q */
++	put_bit(&b, 0);		/* film grain synthesis: not supported */
++	len = bits_finish(&b, 1);
++	if (b.error || len > 64) {
++		*error = b.error ? b.error : -E2BIG;
++		return 0;
++	}
++	memcpy(out, b.bytes, len);
++	return len;
++}
++
++static unsigned int frame_width(const VADecPictureParameterBufferAV1 *p)
++{
++	unsigned int width = (unsigned int)p->frame_width_minus1 + 1;
++
++	return p->pic_info_fields.bits.use_superres ?
++		(width * 8 + p->superres_scale_denominator / 2) /
++			p->superres_scale_denominator :
++		width;
++}
++
++static int uniform_tiles(struct av1_bits *b, unsigned int blocks,
++			 unsigned int count, unsigned int minimum,
++			 unsigned int *log2_out)
++{
++	unsigned int maximum = log2_ceil(blocks < 64 ? blocks : 64);
++
++	for (unsigned int n = minimum; n <= maximum; n++) {
++		unsigned int span = (blocks + (1U << n) - 1) >> n;
++
++		if ((blocks + span - 1) / span != count)
++			continue;
++		for (unsigned int i = minimum; i < n; i++)
++			put_bit(b, 1);
++		if (n < maximum)
++			put_bit(b, 0);
++		*log2_out = n;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static int tile_layout(struct av1_bits *b, const VADecPictureParameterBufferAV1 *p)
++{
++	unsigned int sb_size = p->seq_info_fields.fields.use_128x128_superblock ? 128 : 64;
++	unsigned int cols = (frame_width(p) + sb_size - 1) / sb_size;
++	unsigned int rows = ((unsigned int)p->frame_height_minus1 + sb_size) / sb_size;
++	unsigned int max_width = 4096 / sb_size;
++	unsigned int max_area = (4096 * 2304) / (sb_size * sb_size);
++	unsigned int min_cols_log2 = tile_log2(max_width, cols);
++	unsigned int min_tiles_log2 = tile_log2(max_area, cols * rows);
++	unsigned int cols_log2 = log2_ceil(p->tile_cols);
++	unsigned int rows_log2 = log2_ceil(p->tile_rows);
++
++	if (min_cols_log2 > min_tiles_log2)
++		min_tiles_log2 = min_cols_log2;
++	put_bit(b, p->pic_info_fields.bits.uniform_tile_spacing_flag);
++	if (p->pic_info_fields.bits.uniform_tile_spacing_flag) {
++		if (uniform_tiles(b, cols, p->tile_cols, min_cols_log2, &cols_log2))
++			return -EINVAL;
++		if (uniform_tiles(b, rows, p->tile_rows,
++				  min_tiles_log2 > cols_log2 ?
++					min_tiles_log2 - cols_log2 : 0,
++				  &rows_log2))
++			return -EINVAL;
++	} else {
++		unsigned int widest = 0, remaining = cols, max_height;
++
++		for (unsigned int i = 0; i < p->tile_cols; i++) {
++			unsigned int span = i + 1 == p->tile_cols ? remaining :
++				(unsigned int)p->width_in_sbs_minus_1[i] + 1;
++
++			if (!span || span > remaining)
++				return -EINVAL;
++			put_ns(b, span - 1, remaining < max_width ? remaining : max_width);
++			if (span > widest)
++				widest = span;
++			remaining -= span;
++		}
++		if (remaining)
++			return -EINVAL;
++		max_area = cols * rows;
++		if (min_tiles_log2)
++			max_area >>= min_tiles_log2 + 1;
++		max_height = max_area / widest;
++		if (max_height < 1)
++			max_height = 1;
++		remaining = rows;
++		for (unsigned int i = 0; i < p->tile_rows; i++) {
++			unsigned int span = i + 1 == p->tile_rows ? remaining :
++				(unsigned int)p->height_in_sbs_minus_1[i] + 1;
++
++			if (!span || span > remaining)
++				return -EINVAL;
++			put_ns(b, span - 1, remaining < max_height ? remaining : max_height);
++			remaining -= span;
++		}
++		if (remaining)
++			return -EINVAL;
++	}
++	if (cols_log2 || rows_log2) {
++		put_bits(b, p->context_update_tile_id, cols_log2 + rows_log2);
++		put_bits(b, 3, 2);	/* four-byte tile sizes in our tile group */
++	}
++	return 0;
++}
++
++static void put_delta_q(struct av1_bits *b, int value)
++{
++	put_bit(b, value != 0);
++	if (value)
++		put_signed(b, value, 7);
++}
++
++static void quantization(struct av1_bits *b, const VADecPictureParameterBufferAV1 *p)
++{
++	int separate = p->u_dc_delta_q != p->v_dc_delta_q ||
++		       p->u_ac_delta_q != p->v_ac_delta_q;
++
++	put_bits(b, p->base_qindex, 8);
++	put_delta_q(b, p->y_dc_delta_q);
++	put_bit(b, separate);	/* diff_uv_delta */
++	put_delta_q(b, p->u_dc_delta_q);
++	put_delta_q(b, p->u_ac_delta_q);
++	if (separate) {
++		put_delta_q(b, p->v_dc_delta_q);
++		put_delta_q(b, p->v_ac_delta_q);
++	}
++	put_bit(b, p->qmatrix_fields.bits.using_qmatrix);
++	if (p->qmatrix_fields.bits.using_qmatrix) {
++		put_bits(b, p->qmatrix_fields.bits.qm_y, 4);
++		put_bits(b, p->qmatrix_fields.bits.qm_u, 4);
++		put_bits(b, p->qmatrix_fields.bits.qm_v, 4);
++	}
++}
++
++static int segmentation(struct av1_bits *b, const VADecPictureParameterBufferAV1 *p,
++			unsigned int primary)
++{
++	static const unsigned int widths[8] = { 8, 6, 6, 6, 6, 3, 0, 0 };
++	const VASegmentationStructAV1 *s = &p->seg_info;
++
++	put_bit(b, s->segment_info_fields.bits.enabled);
++	if (!s->segment_info_fields.bits.enabled)
++		return 0;
++	if (primary != AV1_PRIMARY_NONE) {
++		put_bit(b, s->segment_info_fields.bits.update_map);
++		if (s->segment_info_fields.bits.update_map)
++			put_bit(b, s->segment_info_fields.bits.temporal_update);
++		put_bit(b, 1);	/* VA has the resolved table, inherited values included */
++	}
++	for (unsigned int segment = 0; segment < 8; segment++) {
++		for (unsigned int feature = 0; feature < 8; feature++) {
++			int enabled = (s->feature_mask[segment] >> feature) & 1;
++			int value = s->feature_data[segment][feature];
++			int limit = (1 << widths[feature]) - 1;
++
++			put_bit(b, enabled);
++			if (!enabled)
++				continue;
++			if (value > limit || value < (feature < 5 ? -limit : 0))
++				return -EINVAL;
++			if (feature < 5)
++				put_signed(b, value, widths[feature] + 1);
++			else
++				put_bits(b, (unsigned int)value, widths[feature]);
++		}
++	}
++	return 0;
++}
++
++static int coded_lossless(const VADecPictureParameterBufferAV1 *p)
++{
++	if (p->y_dc_delta_q || p->u_dc_delta_q || p->u_ac_delta_q ||
++	    p->v_dc_delta_q || p->v_ac_delta_q)
++		return 0;
++	for (unsigned int i = 0; i < 8; i++) {
++		int qindex = p->base_qindex;
++
++		if (p->seg_info.segment_info_fields.bits.enabled &&
++		    (p->seg_info.feature_mask[i] & 1))
++			qindex += p->seg_info.feature_data[i][0];
++		if (qindex > 0)	/* Clip3(0, 255, qindex) != 0 */
++			return 0;
++	}
++	return 1;
++}
++
++static int filters(struct av1_bits *b, const VADecPictureParameterBufferAV1 *p,
++		   int lossless)
++{
++	static const unsigned int syntax_type[4] = { 0, 2, 3, 1 };
++
++	if (!lossless && !p->pic_info_fields.bits.allow_intrabc) {
++		put_bits(b, p->filter_level[0], 6);
++		put_bits(b, p->filter_level[1], 6);
++		if (p->filter_level[0] || p->filter_level[1]) {
++			put_bits(b, p->filter_level_u, 6);
++			put_bits(b, p->filter_level_v, 6);
++		}
++		put_bits(b, p->loop_filter_info_fields.bits.sharpness_level, 3);
++		put_bit(b, p->loop_filter_info_fields.bits.mode_ref_delta_enabled);
++		if (p->loop_filter_info_fields.bits.mode_ref_delta_enabled) {
++			put_bit(b, 1);	/* loop_filter_delta_update: send all */
++			for (unsigned int i = 0; i < 8; i++) {
++				put_bit(b, 1);
++				put_signed(b, p->ref_deltas[i], 7);
++			}
++			for (unsigned int i = 0; i < 2; i++) {
++				put_bit(b, 1);
++				put_signed(b, p->mode_deltas[i], 7);
++			}
++		}
++		if (p->seq_info_fields.fields.enable_cdef) {
++			put_bits(b, p->cdef_damping_minus_3, 2);
++			put_bits(b, p->cdef_bits, 2);
++			for (unsigned int i = 0; i < (1U << p->cdef_bits); i++) {
++				put_bits(b, p->cdef_y_strengths[i], 6);
++				put_bits(b, p->cdef_uv_strengths[i], 6);
++			}
++		}
++	}
++	if (!(lossless && !p->pic_info_fields.bits.use_superres) &&
++	    !p->pic_info_fields.bits.allow_intrabc) {
++		unsigned int y = p->loop_restoration_fields.bits.yframe_restoration_type;
++		unsigned int cb = p->loop_restoration_fields.bits.cbframe_restoration_type;
++		unsigned int cr = p->loop_restoration_fields.bits.crframe_restoration_type;
++		unsigned int shift = p->loop_restoration_fields.bits.lr_unit_shift;
++
++		put_bits(b, syntax_type[y & 3], 2);
++		put_bits(b, syntax_type[cb & 3], 2);
++		put_bits(b, syntax_type[cr & 3], 2);
++		if (y || cb || cr) {
++			if (shift > 2)
++				return -EINVAL;
++			if (p->seq_info_fields.fields.use_128x128_superblock) {
++				if (shift < 1)
++					return -EINVAL;
++				put_bit(b, shift - 1);
++			} else {
++				put_bit(b, shift != 0);
++				if (shift)
++					put_bit(b, shift == 2);
++			}
++			if (cb || cr)
++				put_bit(b, p->loop_restoration_fields.bits.lr_uv_shift);
++		}
++	}
++	return 0;
++}
++
++static int reference_slots(const VADecPictureParameterBufferAV1 *p,
++			   const struct av1_state *state, unsigned int slots[7])
++{
++	for (unsigned int i = 0; i < 7; i++) {
++		VASurfaceID id;
++		unsigned int slot;
++
++		if (p->ref_frame_idx[i] >= 8)
++			return -EINVAL;
++		id = p->ref_frame_map[p->ref_frame_idx[i]];
++		if (id == VA_INVALID_SURFACE)
++			return -EINVAL;	/* missing reference */
++		for (slot = 0; slot < 8; slot++)
++			if (state->refs[slot].surface == id)
++				break;
++		if (slot == 8)
++			return -EINVAL;	/* reference is outside the firmware DPB */
++		slots[i] = slot;
++	}
++	return 0;
++}
++
++static int relative_distance(unsigned int bits, int a, int b)
++{
++	unsigned int delta = (unsigned int)(a - b), sign = 1U << (bits - 1);
++
++	return (int)(delta & (sign - 1)) - (int)(delta & sign);
++}
++
++static int skip_mode_allowed(const VADecPictureParameterBufferAV1 *p,
++			     const struct av1_state *state,
++			     const unsigned int slots[7])
++{
++	unsigned int bits = p->order_hint_bits_minus_1 + 1;
++	int forward = -1, backward = -1;
++
++	if (!p->seq_info_fields.fields.enable_order_hint ||
++	    !p->mode_control_fields.bits.reference_select)
++		return 0;
++	for (unsigned int i = 0; i < 7; i++) {
++		int hint = state->refs[slots[i]].params.order_hint;
++		int delta = relative_distance(bits, hint, p->order_hint);
++
++		if (delta < 0 && (forward < 0 || relative_distance(bits, hint, forward) > 0))
++			forward = hint;
++		if (delta > 0 && (backward < 0 || relative_distance(bits, hint, backward) < 0))
++			backward = hint;
++	}
++	if (forward < 0)
++		return 0;
++	if (backward >= 0)
++		return 1;
++	for (unsigned int i = 0; i < 7; i++)
++		if (relative_distance(bits, state->refs[slots[i]].params.order_hint,
++				      forward) < 0)
++			return 1;
++	return 0;
++}
++
++static unsigned int recenter(unsigned int reference, unsigned int value)
++{
++	if (value > 2 * reference)
++		return value;
++	return value >= reference ? 2 * (value - reference) :
++		2 * (reference - value) - 1;
++}
++
++static int global_motion(struct av1_bits *b, const VADecPictureParameterBufferAV1 *p,
++			 const VADecPictureParameterBufferAV1 *primary)
++{
++	for (unsigned int ref = 0; ref < 7; ref++) {
++		const VAWarpedMotionParamsAV1 *motion = &p->wm[ref];
++		unsigned int type = motion->wmtype;
++		static const unsigned int order[6] = { 2, 3, 4, 5, 0, 1 };
++
++		if (type > VAAV1TransformationAffine)
++			return -EINVAL;
++		put_bit(b, type != VAAV1TransformationIdentity);
++		if (type == VAAV1TransformationIdentity)
++			continue;
++		put_bit(b, type == VAAV1TransformationRotzoom);
++		if (type != VAAV1TransformationRotzoom)
++			put_bit(b, type == VAAV1TransformationTranslation);
++		for (unsigned int k = 0; k < 6; k++) {
++			unsigned int index = order[k];
++			unsigned int absolute_bits = 12, precision = 15;
++			int unit, identity, previous, predictor, limit;
++			int64_t value;
++			unsigned int count, r, v, centered;
++
++			if (index >= 2 && type < VAAV1TransformationRotzoom)
++				continue;
++			if ((index == 4 || index == 5) && type != VAAV1TransformationAffine)
++				continue;
++			if (index < 2) {
++				int low = !p->pic_info_fields.bits.allow_high_precision_mv;
++
++				absolute_bits = type == VAAV1TransformationTranslation ?
++					9 - low : 12;
++				precision = type == VAAV1TransformationTranslation ?
++					3 - low : 6;
++			}
++			unit = 1 << (16 - precision);
++			identity = index % 3 == 2 ? 65536 : 0;
++			value = ((int64_t)motion->wmmat[index] - identity) / unit;
++			previous = primary ? primary->wm[ref].wmmat[index] : identity;
++			/* The predictor is arithmetically shifted, negative values too. */
++			predictor = (previous >> (16 - precision)) - identity / unit;
++			limit = 1 << absolute_bits;
++			if (motion->wmmat[index] % unit || value < -limit || value > limit ||
++			    predictor < -limit || predictor > limit)
++				return -EINVAL;
++			count = 2 * limit + 1;
++			r = predictor + limit;
++			v = (unsigned int)(value + limit);
++			centered = 2 * r <= count ? recenter(r, v) :
++				recenter(count - 1 - r, count - 1 - v);
++			put_subexp(b, centered, count);
++		}
++	}
++	return 0;
++}
++
++/* Frame OBU payload (header + one tile group) appended to the AU buffer. */
++static int append_obu(struct av1_codec *codec, unsigned int type,
++		      const uint8_t *header, size_t header_len,
++		      const struct av1_picture *picture)
++{
++	uint8_t prefix[10];
++	size_t prefix_len = 0, length = header_len;
++	unsigned int n_tiles = 0;
++	int ret;
++
++	if (picture) {
++		n_tiles = picture->params.tile_cols * picture->params.tile_rows;
++		for (unsigned int i = 0; i < picture->n_tiles; i++)
++			length += picture->tiles[i].size;
++		length += 4 * (size_t)(n_tiles - 1);
++	}
++	prefix[prefix_len++] = (uint8_t)(type << 3 | 2);	/* has_size_field */
++	do {
++		uint8_t byte = length & 0x7f;
++
++		length >>= 7;
++		prefix[prefix_len++] = byte | (length ? 0x80 : 0);
++	} while (length);
++	ret = vpu_codec_append(&codec->au, &codec->au_len, &codec->au_cap,
++			       prefix, prefix_len, 0);
++	if (!ret && header_len)
++		ret = vpu_codec_append(&codec->au, &codec->au_len, &codec->au_cap,
++				       header, header_len, 0);
++	if (ret || !picture)
++		return ret;
++	/* Tiles in raster order, all but the last with a le(4) size. */
++	for (unsigned int i = 0; i < n_tiles; i++) {
++		const struct av1_tile *tile = NULL;
++
++		for (unsigned int j = 0; j < picture->n_tiles; j++) {
++			if (picture->tiles[j].row * picture->params.tile_cols +
++			    picture->tiles[j].column == i) {
++				tile = &picture->tiles[j];
++				break;
++			}
++		}
++		if (!tile || !tile->size || tile->size > UINT32_MAX)
++			return -EINVAL;
++		if (i + 1 < n_tiles) {
++			uint32_t size = (uint32_t)(tile->size - 1);
++			uint8_t le[4] = { size, size >> 8, size >> 16, size >> 24 };
++
++			ret = vpu_codec_append(&codec->au, &codec->au_len,
++					       &codec->au_cap, le, 4, 0);
++			if (ret)
++				return ret;
++		}
++		ret = vpu_codec_append(&codec->au, &codec->au_len, &codec->au_cap,
++				       picture->data + tile->offset, tile->size, 0);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int frame_obu(struct av1_codec *codec, const struct av1_picture *picture,
++		     const struct av1_state *state, unsigned int refresh,
++		     int show, int reset)
++{
++	const VADecPictureParameterBufferAV1 *p = &picture->params;
++	struct av1_bits *b = calloc(1, sizeof(*b));
++	unsigned int type, primary, slots[7] = {0};
++	unsigned int order_bits = p->order_hint_bits_minus_1 + 1;
++	int intra, resilient, lossless, skip_allowed, ret = 0;
++	unsigned int f_type = p->pic_info_fields.bits.frame_type;
++	int sct = p->pic_info_fields.bits.allow_screen_content_tools;
++	int order_hint = p->seq_info_fields.fields.enable_order_hint;
++	size_t len;
++
++	if (!b)
++		return -ENOMEM;
++	/* Hidden keys must not acquire the implicit all-slot refresh of a shown key. */
++	type = f_type == AV1_KEY_FRAME && !reset ? AV1_INTRA_ONLY : f_type;
++	intra = type == AV1_KEY_FRAME || type == AV1_INTRA_ONLY;
++	resilient = (type == AV1_KEY_FRAME && show) || type == AV1_SWITCH_FRAME ||
++		    p->pic_info_fields.bits.error_resilient_mode;
++	primary = intra || resilient ? AV1_PRIMARY_NONE : p->primary_ref_frame;
++	if (!intra && reference_slots(p, state, slots)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	put_bit(b, 0);	/* show_existing_frame: the VA client resolves it */
++	put_bits(b, type, 2);
++	put_bit(b, show);
++	if (!show)
++		put_bit(b, 0);	/* showable_frame: reference installation only */
++	if (type != AV1_SWITCH_FRAME && !(type == AV1_KEY_FRAME && show))
++		put_bit(b, resilient);
++	put_bit(b, p->pic_info_fields.bits.disable_cdf_update);
++	put_bit(b, sct);
++	if (sct)
++		put_bit(b, p->pic_info_fields.bits.force_integer_mv);
++	if (type != AV1_SWITCH_FRAME)
++		put_bit(b, 1);	/* frame_size_override_flag: explicit sizes */
++	if (order_hint)
++		put_bits(b, p->order_hint, order_bits);
++	if (!intra && !resilient)
++		put_bits(b, primary, 3);
++	if (type != AV1_SWITCH_FRAME && !(type == AV1_KEY_FRAME && show))
++		put_bits(b, refresh, 8);
++	if ((!intra || refresh != 0xff) && resilient && order_hint)
++		for (unsigned int i = 0; i < 8; i++)
++			put_bits(b, state->refs[i].params.order_hint, order_bits);
++	if (!intra) {
++		if (order_hint)
++			put_bit(b, 0);	/* frame_refs_short_signaling */
++		for (unsigned int i = 0; i < 7; i++)
++			put_bits(b, slots[i], 3);
++		if (!resilient)
++			for (unsigned int i = 0; i < 7; i++)
++				put_bit(b, 0);	/* found_ref: no size from a reference */
++	}
++	put_bits(b, p->frame_width_minus1, log2_ceil(codec->width));
++	put_bits(b, p->frame_height_minus1, log2_ceil(codec->height));
++	put_bit(b, p->pic_info_fields.bits.use_superres);
++	if (p->pic_info_fields.bits.use_superres)
++		put_bits(b, p->superres_scale_denominator - 9, 3);
++	put_bit(b, 0);	/* render size = frame size */
++	if (intra) {
++		if (sct && !p->pic_info_fields.bits.use_superres)
++			put_bit(b, p->pic_info_fields.bits.allow_intrabc);
++	} else {
++		if (!p->pic_info_fields.bits.force_integer_mv)
++			put_bit(b, p->pic_info_fields.bits.allow_high_precision_mv);
++		put_bit(b, p->interp_filter == 4);
++		if (p->interp_filter != 4)
++			put_bits(b, p->interp_filter, 2);
++		put_bit(b, p->pic_info_fields.bits.is_motion_mode_switchable);
++		if (!resilient && order_hint)
++			put_bit(b, p->pic_info_fields.bits.use_ref_frame_mvs);
++	}
++	if (!p->pic_info_fields.bits.disable_cdf_update)
++		put_bit(b, p->pic_info_fields.bits.disable_frame_end_update_cdf);
++	if (tile_layout(b, p)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	quantization(b, p);
++	if (segmentation(b, p, primary)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (p->base_qindex)
++		put_bit(b, p->mode_control_fields.bits.delta_q_present_flag);
++	if (p->mode_control_fields.bits.delta_q_present_flag) {
++		put_bits(b, p->mode_control_fields.bits.log2_delta_q_res, 2);
++		if (!p->pic_info_fields.bits.allow_intrabc)
++			put_bit(b, p->mode_control_fields.bits.delta_lf_present_flag);
++		if (p->mode_control_fields.bits.delta_lf_present_flag) {
++			put_bits(b, p->mode_control_fields.bits.log2_delta_lf_res, 2);
++			put_bit(b, p->mode_control_fields.bits.delta_lf_multi);
++		}
++	}
++	lossless = coded_lossless(p);
++	if (filters(b, p, lossless)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (!lossless)
++		put_bit(b, p->mode_control_fields.bits.tx_mode == 2);
++	if (!intra)
++		put_bit(b, p->mode_control_fields.bits.reference_select);
++	skip_allowed = !intra && skip_mode_allowed(p, state, slots);
++	if (!skip_allowed && p->mode_control_fields.bits.skip_mode_present) {
++		ret = -EINVAL;	/* skip mode with references that do not allow it */
++		goto out;
++	}
++	if (skip_allowed)
++		put_bit(b, p->mode_control_fields.bits.skip_mode_present);
++	if (!intra && !resilient)
++		put_bit(b, p->pic_info_fields.bits.allow_warped_motion);
++	put_bit(b, p->mode_control_fields.bits.reduced_tx_set_used);
++	if (!intra && global_motion(b, p, primary == AV1_PRIMARY_NONE ? NULL :
++				    &state->refs[slots[primary]].params)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	put_align(b);	/* byte_alignment() after the frame header */
++	if (p->tile_cols * p->tile_rows > 1) {
++		put_bit(b, 0);	/* tile_start_and_end_present_flag: one group */
++		put_align(b);
++	}
++	len = bits_finish(b, 0);
++	if (b->error) {
++		ret = b->error;
++		goto out;
++	}
++	ret = append_obu(codec, 6, b->bytes, len, picture);
++out:
++	free(b);
++	return ret;
++}
++
++/* ---- reference bookkeeping ------------------------------------------- */
++
++static int referenced(const VADecPictureParameterBufferAV1 *p, VASurfaceID id)
++{
++	if (id == VA_INVALID_SURFACE)
++		return 0;
++	for (unsigned int i = 0; i < 8; i++)
++		if (p->ref_frame_map[i] == id)
++			return 1;
++	return 0;
++}
++
++static int free_slot(const struct av1_state *state,
++		     const VADecPictureParameterBufferAV1 *p)
++{
++	for (unsigned int i = 0; i < 8; i++)
++		if (!referenced(p, state->refs[i].surface))
++			return (int)i;
++	return -1;
++}
++
++static void remember(struct av1_state *state, const struct av1_picture *picture,
++		     unsigned int refresh)
++{
++	int assigned = 0;
++
++	if (!refresh)
++		return;
++	for (unsigned int i = 0; i < 8; i++) {
++		struct av1_reference *ref = &state->refs[i];
++
++		if (ref->surface == picture->params.current_frame)
++			ref->surface = VA_INVALID_SURFACE;
++		if (refresh & (1U << i)) {
++			ref->params = picture->params;
++			/* One canonical slot when a key frame refreshes all eight. */
++			ref->surface = assigned ? VA_INVALID_SURFACE :
++				picture->params.current_frame;
++			assigned = 1;
++		}
++	}
++}
++
++static void state_init(struct av1_state *state)
++{
++	memset(state, 0, sizeof(*state));
++	for (unsigned int i = 0; i < 8; i++)
++		state->refs[i].surface = VA_INVALID_SURFACE;
++}
++
++static void picture_free(struct av1_picture *picture)
++{
++	if (!picture)
++		return;
++	free(picture->data);
++	free(picture->deferred);
++	free(picture);
++}
++
++static struct av1_picture *picture_clone(const struct av1_picture *picture)
++{
++	struct av1_picture *copy = malloc(sizeof(*copy));
++
++	if (!copy)
++		return NULL;
++	memcpy(copy, picture, sizeof(*copy));
++	copy->n_pending = 0;
++	copy->deferred = NULL;
++	copy->deferred_len = copy->deferred_cap = 0;
++	copy->has_deferred = 0;
++	copy->data = malloc(picture->data_len ? picture->data_len : 1);
++	if (!copy->data) {
++		free(copy);
++		return NULL;
++	}
++	memcpy(copy->data, picture->data, picture->data_len);
++	copy->data_cap = picture->data_len;
++	return copy;
++}
++
++static void drop_next(struct av1_codec *codec)
++{
++	if (!codec->next_valid)
++		return;
++	if (codec->next.pending_reference != codec->state.pending_reference)
++		picture_free(codec->next.pending_reference);
++	codec->next_valid = 0;
++}
++
++/* ---- codec ops ---------------------------------------------------------- */
++
++static int av1_enabled(void)
++{
++	const char *value = getenv("IRIS_VAAPI_AV1");
++
++	return value && !strcmp(value, "1");
++}
++
++static int av1_supports_profile(VAProfile profile)
++{
++	/* Default off until the tablet conformance run passes: a wrong frame
++	 * header rebuild would show corrupt video instead of a dav1d fallback. */
++	return profile == VAProfileAV1Profile0 && av1_enabled();
++}
++
++static enum vpu_pixel_format av1_pixel_format(VAProfile profile)
++{
++	return VPU_PIXEL_FORMAT_NV12;
++}
++
++static void *av1_create(VAProfile profile, unsigned int width, unsigned int height)
++{
++	struct av1_codec *codec = calloc(1, sizeof(*codec));
++
++	if (!codec)
++		return NULL;
++	codec->width = width;
++	codec->height = height;
++	state_init(&codec->state);
++	return codec;
++}
++
++static void av1_reset_session(void *private)
++{
++	struct av1_codec *codec = private;
++
++	drop_next(codec);
++	picture_free(codec->state.pending_reference);
++	state_init(&codec->state);
++}
++
++static void av1_destroy(void *private)
++{
++	struct av1_codec *codec = private;
++
++	av1_reset_session(codec);
++	free(codec->picture.data);
++	free(codec->picture.deferred);
++	free(codec->au);
++	free(codec);
++}
++
++static void av1_reconfigure(void *private, unsigned int width, unsigned int height)
++{
++	struct av1_codec *codec = private;
++
++	codec->width = width;
++	codec->height = height;
++	av1_reset_session(codec);
++}
++
++static void av1_begin_picture(void *private)
++{
++	struct av1_codec *codec = private;
++
++	drop_next(codec);
++	codec->picture.has_params = 0;
++	codec->picture.n_tiles = 0;
++	codec->picture.data_len = 0;
++	codec->picture.n_pending = 0;
++	codec->picture.has_deferred = 0;
++	codec->picture.deferred_len = 0;
++}
++
++static void av1_finish_picture(void *private)
++{
++	struct av1_codec *codec = private;
++
++	/* EndPicture succeeded: the firmware has the access unit, so commit the
++	 * slot state it was built against. */
++	if (codec->next_valid) {
++		if (codec->state.pending_reference != codec->next.pending_reference)
++			picture_free(codec->state.pending_reference);
++		codec->state = codec->next;
++		codec->next_valid = 0;
++	}
++	av1_begin_picture(codec);
++}
++
++static int pair_slices(struct av1_codec *codec, const uint8_t *data, size_t size)
++{
++	struct av1_picture *pic = &codec->picture;
++
++	for (unsigned int i = 0; i < pic->n_pending; i++) {
++		const VASliceParameterBufferAV1 *s = &pic->pending[i];
++		size_t offset = s->slice_data_offset, length = s->slice_data_size;
++		struct av1_tile *tile;
++		int ret;
++
++		if (s->slice_data_flag != VA_SLICE_DATA_FLAG_ALL)
++			return -ENOTSUP;
++		if (offset > size || length > size - offset)
++			return -EINVAL;
++		if (pic->n_tiles >= AV1_MAX_TILES)
++			return -E2BIG;
++		tile = &pic->tiles[pic->n_tiles];
++		tile->row = s->tile_row;
++		tile->column = s->tile_column;
++		tile->offset = pic->data_len;
++		tile->size = length;
++		ret = vpu_codec_append(&pic->data, &pic->data_len, &pic->data_cap,
++				       data + offset, length, 0);
++		if (ret)
++			return ret;
++		pic->n_tiles++;
++	}
++	pic->n_pending = 0;
++	return 0;
++}
++
++static int av1_render(void *private, VABufferType type, const void *data,
++		      size_t size, unsigned int elements)
++{
++	struct av1_codec *codec = private;
++	struct av1_picture *pic = &codec->picture;
++
++	switch (type) {
++	case VAPictureParameterBufferType:
++		if (size < sizeof(pic->params) || elements != 1)
++			return -EINVAL;
++		memcpy(&pic->params, data, sizeof(pic->params));
++		pic->has_params = 1;
++		return 0;
++	case VASliceParameterBufferType: {
++		size_t element = size / elements;
++
++		if (element < sizeof(VASliceParameterBufferAV1))
++			return -EINVAL;
++		for (unsigned int j = 0; j < elements; j++) {
++			if (pic->n_pending >= AV1_MAX_TILES)
++				return -E2BIG;
++			memcpy(&pic->pending[pic->n_pending++],
++			       (const uint8_t *)data + (size_t)j * element,
++			       sizeof(VASliceParameterBufferAV1));
++		}
++		/* Chromium: the data buffer came first; pair it now. */
++		if (pic->has_deferred) {
++			int ret = pair_slices(codec, pic->deferred, pic->deferred_len);
++
++			pic->has_deferred = 0;
++			pic->deferred_len = 0;
++			return ret;
++		}
++		return 0;
++	}
++	case VASliceDataBufferType:
++		if (!pic->n_pending) {
++			/* Data before its tile parameters: keep it for them. */
++			if (pic->has_deferred)
++				return -EINVAL;
++			pic->deferred_len = 0;
++			if (vpu_codec_append(&pic->deferred, &pic->deferred_len,
++					     &pic->deferred_cap, data, size, 0))
++				return -ENOMEM;
++			pic->has_deferred = 1;
++			return 0;
++		}
++		return pair_slices(codec, data, size);
++	default:
++		/* No IQ matrix or other buffers in AV1 decode. */
++		return 0;
++	}
++}
++
++static int av1_check(const struct av1_codec *codec, const struct av1_picture *picture)
++{
++	const VADecPictureParameterBufferAV1 *p = &picture->params;
++	unsigned int width = codec->width, height = codec->height;
++	int intra;
++
++	if (!picture->has_params || !picture->n_tiles || picture->n_pending ||
++	    picture->has_deferred)
++		return -EINVAL;
++	if (p->profile != 0 || p->bit_depth_idx != 0 ||
++	    p->seq_info_fields.fields.mono_chrome ||
++	    !p->seq_info_fields.fields.subsampling_x ||
++	    !p->seq_info_fields.fields.subsampling_y)
++		return -ENOTSUP;	/* this build: Main 8-bit 4:2:0 to NV12 only */
++	if (p->pic_info_fields.bits.large_scale_tile || p->anchor_frames_num)
++		return -ENOTSUP;
++	if (p->film_grain_info.film_grain_info_fields.bits.apply_grain)
++		return -ENOTSUP;	/* film grain synthesis is not supported */
++	if (p->current_frame == VA_INVALID_SURFACE || p->frame_width_minus1 >= width ||
++	    p->frame_height_minus1 >= height || width < 128 || height < 128 ||
++	    width > 8192 || height > 8192 || width * height > 35651584 ||
++	    !(p->frame_width_minus1 & 1) || !(p->frame_height_minus1 & 1))
++		return -EINVAL;
++	if (!p->tile_cols || p->tile_cols > 64 || !p->tile_rows || p->tile_rows > 64 ||
++	    picture->n_tiles != (unsigned int)p->tile_cols * p->tile_rows ||
++	    p->context_update_tile_id >= p->tile_cols * p->tile_rows ||
++	    p->primary_ref_frame > 7 ||
++	    (p->seq_info_fields.fields.enable_order_hint && p->order_hint_bits_minus_1 > 7) ||
++	    p->cdef_bits > 3)
++		return -EINVAL;
++	if (p->pic_info_fields.bits.use_superres &&
++	    (p->superres_scale_denominator < 9 || p->superres_scale_denominator > 16))
++		return -EINVAL;
++	intra = p->pic_info_fields.bits.frame_type == AV1_KEY_FRAME ||
++		p->pic_info_fields.bits.frame_type == AV1_INTRA_ONLY;
++	if ((p->pic_info_fields.bits.allow_intrabc &&
++	     !(intra && p->pic_info_fields.bits.allow_screen_content_tools &&
++	       !p->pic_info_fields.bits.use_superres)) ||
++	    (p->pic_info_fields.bits.force_integer_mv && !intra &&
++	     !p->pic_info_fields.bits.allow_screen_content_tools) ||
++	    (p->mode_control_fields.bits.delta_q_present_flag && !p->base_qindex) ||
++	    (p->mode_control_fields.bits.delta_lf_present_flag &&
++	     (!p->mode_control_fields.bits.delta_q_present_flag ||
++	      p->pic_info_fields.bits.allow_intrabc)))
++		return -EINVAL;
++	return 0;
++}
++
++static int av1_build_access_unit(void *private, struct vpu_codec_access_unit *unit)
++{
++	struct av1_codec *codec = private;
++	const struct av1_picture *picture = &codec->picture;
++	const VADecPictureParameterBufferAV1 *p = &picture->params;
++	unsigned int f_type = p->pic_info_fields.bits.frame_type;
++	struct av1_state *next = &codec->next;
++	uint8_t sequence[64];
++	size_t sequence_len;
++	int new_sequence, reset, slot, error = 0, ret;
++	unsigned int refresh;
++
++	drop_next(codec);	/* a rebuild after a session reset starts over */
++	ret = av1_check(codec, picture);
++	if (ret)
++		return ret;
++	sequence_len = sequence_header(p, codec->width, codec->height, sequence, &error);
++	if (!sequence_len)
++		return error ? error : -EINVAL;
++
++	*next = codec->state;	/* shares pending_reference until replaced */
++	new_sequence = next->sequence_len != sequence_len ||
++		       memcmp(next->sequence, sequence, sequence_len);
++	if (new_sequence && f_type != AV1_KEY_FRAME)
++		return -EINVAL;	/* a sequence must start with a key frame */
++	if (new_sequence) {
++		state_init(next);	/* drops the shared pointer, not the object */
++		memcpy(next->sequence, sequence, sequence_len);
++		next->sequence_len = sequence_len;
++	}
++	codec->next_valid = 1;
++	reset = f_type == AV1_SWITCH_FRAME ||
++		(f_type == AV1_KEY_FRAME &&
++		 (p->pic_info_fields.bits.show_frame || new_sequence));
++
++	codec->au_len = 0;
++	ret = append_obu(codec, 2, NULL, 0, NULL);	/* temporal delimiter */
++	if (!ret && new_sequence)
++		ret = append_obu(codec, 1, sequence, sequence_len, NULL);
++	if (ret)
++		return ret;
++
++	/*
++	 * VA omits refresh_frame_flags.  When all eight slots still hold live
++	 * references, the previous picture was decoded without replacing any of
++	 * them; the current VA reference map now tells which slot can retire.
++	 * Replay that uncommitted picture as NOSHOW first (the kernel recycles
++	 * NOSHOW CAPTURE buffers), keeping its entropy and motion state.
++	 */
++	if (next->pending_reference && !reset &&
++	    referenced(p, next->pending_reference->params.current_frame)) {
++		slot = free_slot(next, p);
++		if (slot < 0)
++			return -EINVAL;	/* reference map exceeds eight frames */
++		refresh = 1U << slot;
++		ret = frame_obu(codec, next->pending_reference, next, refresh, 0, 0);
++		if (ret)
++			return ret;
++		remember(next, next->pending_reference, refresh);
++	}
++	next->pending_reference = NULL;	/* committed: freed at finish */
++
++	slot = free_slot(next, p);
++	refresh = reset ? 0xff : slot >= 0 ? 1U << slot : 0;
++	ret = frame_obu(codec, picture, next, refresh, 1, reset);
++	if (ret)
++		return ret;
++	remember(next, picture, refresh);
++	if (!refresh) {
++		next->pending_reference = picture_clone(picture);
++		if (!next->pending_reference)
++			return -ENOMEM;
++	}
++
++	unit->data = codec->au;
++	unit->size = codec->au_len;
++	unit->random_access = f_type == AV1_KEY_FRAME &&
++			      p->pic_info_fields.bits.show_frame;
++	unit->new_sequence = new_sequence;
++	return 0;
++}
++
++const struct vpu_codec_ops vpu_av1_codec_ops = {
++	.name = "av1",
++	.supports_profile = av1_supports_profile,
++	.id = VPU_CODEC_AV1,
++	.pixel_format = av1_pixel_format,
++	.create = av1_create,
++	.destroy = av1_destroy,
++	.reconfigure = av1_reconfigure,
++	.reset_session = av1_reset_session,
++	.begin_picture = av1_begin_picture,
++	.finish_picture = av1_finish_picture,
++	.render = av1_render,
++	.build_access_unit = av1_build_access_unit,
++};
+diff --git a/src/codec/codec.c b/src/codec/codec.c
+index 8572d60..e97112b 100644
+--- a/src/codec/codec.c
++++ b/src/codec/codec.c
+@@ -16,6 +16,7 @@ static const struct vpu_codec_ops *const codecs[] = {
+ 	&vpu_h264_codec_ops,
+ 	&vpu_hevc_codec_ops,
+ 	&vpu_vp9_codec_ops,
++	&vpu_av1_codec_ops,
+ };
+ 
+ static const VAProfile codec_profiles[] = {
+@@ -26,6 +27,8 @@ static const VAProfile codec_profiles[] = {
+ 	VAProfileHEVCMain10,
+ 	VAProfileVP9Profile0,
+ 	VAProfileVP9Profile2,
++	/* Listed only with IRIS_VAAPI_AV1=1 (see av1_codec.c). */
++	VAProfileAV1Profile0,
+ };
+ 
+ static const struct vpu_codec_ops *find_codec(VAProfile profile)
+diff --git a/src/codec/codec_internal.h b/src/codec/codec_internal.h
+index 1c8d802..6833327 100644
+--- a/src/codec/codec_internal.h
++++ b/src/codec/codec_internal.h
+@@ -37,6 +37,7 @@ struct vpu_codec_ops {
+ extern const struct vpu_codec_ops vpu_h264_codec_ops;
+ extern const struct vpu_codec_ops vpu_hevc_codec_ops;
+ extern const struct vpu_codec_ops vpu_vp9_codec_ops;
++extern const struct vpu_codec_ops vpu_av1_codec_ops;
+ 
+ int vpu_codec_has_start_code(const uint8_t *data, size_t size);
+ int vpu_codec_append(uint8_t **buffer, size_t *length, size_t *capacity,
+diff --git a/src/codec/types.h b/src/codec/types.h
+index 0ee1596..2f87bf0 100644
+--- a/src/codec/types.h
++++ b/src/codec/types.h
+@@ -10,6 +10,8 @@ enum vpu_codec_id {
+ 	VPU_CODEC_H264,
+ 	VPU_CODEC_HEVC,
+ 	VPU_CODEC_VP9,
++	VPU_CODEC_AV1,
++	VPU_CODEC_COUNT
+ };
+ 
+ /* Standard linear image FOURCC values, independent of any platform API. */
+diff --git a/src/decode/decode.c b/src/decode/decode.c
+index f4130e8..a334f9c 100644
+--- a/src/decode/decode.c
++++ b/src/decode/decode.c
+@@ -647,6 +647,19 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
+ 	if (ctx->codec == VPU_CODEC_HEVC) {
+ 		const char *dump_path = getenv("VPU_HEVC_DUMP");
+ 
++		if (dump_path && *dump_path) {
++			FILE *dump = fopen(dump_path, "ab");
++
++			if (dump) {
++				fwrite(au, 1, au_len, dump);
++				fclose(dump);
++			}
++		}
++	} else if (ctx->codec == VPU_CODEC_AV1) {
++		/* The rebuilt temporal units form a low-overhead OBU stream
++		 * that dav1d / FFmpeg (-f obu) can decode for comparison. */
++		const char *dump_path = getenv("VPU_AV1_DUMP");
++
+ 		if (dump_path && *dump_path) {
+ 			FILE *dump = fopen(dump_path, "ab");
+ 
+@@ -874,8 +887,12 @@ vpu_decode_end_impl(struct vpu_decode_ctx *ctx)
+ 	{
+ 		struct vpu_surface *target = find_surface(ctx,
+ 							   ctx->current_target);
++		/* AV1 temporal units are rebuilt with every picture shown, and
++		 * AV1 has no display reordering, so the firmware returns each
++		 * picture without further input, as in decode-order mode. */
+ 		int wait_exported_codec = ctx->codec == VPU_CODEC_H264 ||
+-			ctx->codec == VPU_CODEC_HEVC;
++			ctx->codec == VPU_CODEC_HEVC ||
++			ctx->codec == VPU_CODEC_AV1;
+ 		int first_field = (vpu_codec_field_state(ctx->codec_adapter) & 1) &&
+ 			!ctx->second_field;
+ 		/* The first field of a pair cannot complete until the second is
+@@ -975,6 +992,18 @@ vpu_decode_sync_impl(struct vpu_decode_ctx *ctx, VASurfaceID id)
+ 	if (!ctx->eos_sent &&
+ 	    (ctx->codec == VPU_CODEC_H264 || ctx->codec == VPU_CODEC_HEVC))
+ 		return wait_surface_ready(ctx, id, 100);
++	/* AV1: every rebuilt picture is shown, so it completes without more
++	 * input.  Only if the firmware still holds it, fall back to the EOS
++	 * flush below (which ends the session: the stream resumes at the next
++	 * key frame). */
++	if (!ctx->eos_sent && ctx->codec == VPU_CODEC_AV1) {
++		int ret = wait_surface_ready(ctx, id, 100);
++
++		if (ret != -ETIMEDOUT)
++			return ret;
++		fprintf(stderr, "vpu-vaapi: AV1 surface %u held by firmware, flushing\n",
++			id);
++	}
+ 
+ 	/* Release the held VP9 picture without ending its reference lifetime.
+ 	 * This internal show-existing AU has no VA target mapping.
+diff --git a/src/platform/platform.c b/src/platform/platform.c
+index c199c05..3a4924e 100644
+--- a/src/platform/platform.c
++++ b/src/platform/platform.c
+@@ -10,7 +10,7 @@
+ struct vpu_platform {
+ 	const struct vpu_platform_ops *ops;
+ 	char *device;
+-	unsigned char support[3][2];
++	unsigned char support[VPU_CODEC_COUNT][2];
+ };
+ 
+ struct vpu_platform_session {
+@@ -64,7 +64,7 @@ static struct vpu_platform *create_platform(const struct vpu_platform_ops *ops,
+ 		return NULL;
+ 	}
+ 	platform->ops = ops;
+-	for (int codec = VPU_CODEC_H264; codec <= VPU_CODEC_VP9; codec++) {
++	for (int codec = VPU_CODEC_H264; codec < VPU_CODEC_COUNT; codec++) {
+ 		platform->support[codec][0] = ops->supports(platform->device, codec,
+ 			VPU_PIXEL_FORMAT_NV12) != 0;
+ 		platform->support[codec][1] = ops->supports(platform->device, codec,
+@@ -77,7 +77,7 @@ static int platform_has_capability(const struct vpu_platform *platform)
+ {
+ 	int codec;
+ 
+-	for (codec = VPU_CODEC_H264; codec <= VPU_CODEC_VP9; codec++)
++	for (codec = VPU_CODEC_H264; codec < VPU_CODEC_COUNT; codec++)
+ 		if (platform->support[codec][0] || platform->support[codec][1])
+ 			return 1;
+ 	return 0;
+@@ -156,7 +156,7 @@ int vpu_platform_supports(const struct vpu_platform *platform,
+ {
+ 	unsigned int format_index;
+ 
+-	if (!platform || codec < VPU_CODEC_H264 || codec > VPU_CODEC_VP9)
++	if (!platform || codec < VPU_CODEC_H264 || codec >= VPU_CODEC_COUNT)
+ 		return 0;
+ 	if (format == VPU_PIXEL_FORMAT_NV12)
+ 		format_index = 0;
+diff --git a/src/platform/qcom/iris.c b/src/platform/qcom/iris.c
+index 4517b9d..7e61fa4 100644
+--- a/src/platform/qcom/iris.c
++++ b/src/platform/qcom/iris.c
+@@ -14,6 +14,11 @@
+ #include "../platform_internal.h"
+ #include "v4l2_decoder.h"
+ 
++#ifndef V4L2_PIX_FMT_AV1
++/* Stateful AV1 OBU stream (the format qcom_iris advertises), not AV1_FRAME. */
++#define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '0', '1')
++#endif
++
+ static unsigned int v4l2_codec_format(enum vpu_codec_id codec)
+ {
+ 	switch (codec) {
+@@ -21,6 +26,8 @@ static unsigned int v4l2_codec_format(enum vpu_codec_id codec)
+ 		return V4L2_PIX_FMT_HEVC;
+ 	case VPU_CODEC_VP9:
+ 		return V4L2_PIX_FMT_VP9;
++	case VPU_CODEC_AV1:
++		return V4L2_PIX_FMT_AV1;
+ 	case VPU_CODEC_H264:
+ 	default:
+ 		return V4L2_PIX_FMT_H264;
+@@ -82,7 +89,7 @@ static char *qcom_iris_discover_device(void)
+ 			continue;
+ 		/* Compressed OUTPUT + raw CAPTURE distinguishes the decoder
+ 		 * from the Iris encoder, which shares the same driver name. */
+-		for (int codec = VPU_CODEC_H264; codec <= VPU_CODEC_VP9; codec++) {
++		for (int codec = VPU_CODEC_H264; codec < VPU_CODEC_COUNT; codec++) {
+ 			if (qcom_iris_supports(devices.gl_pathv[i], codec, VPU_PIXEL_FORMAT_NV12) ||
+ 			    qcom_iris_supports(devices.gl_pathv[i], codec, VPU_PIXEL_FORMAT_P010)) {
+ 				device = strdup(devices.gl_pathv[i]);
+diff --git a/src/vaapi/vaapi_config.c b/src/vaapi/vaapi_config.c
+index 8a57c78..9ce4491 100644
+--- a/src/vaapi/vaapi_config.c
++++ b/src/vaapi/vaapi_config.c
+@@ -139,6 +139,11 @@ vpu_vaGetConfigAttributes(VADriverContextP ctx, VAProfile profile,
+ 		case VAConfigAttribMaxPictureHeight:
+ 			attrib_list[i].value = 4096;
+ 			break;
++		case VAConfigAttribDecAV1Features:
++			/* No large-scale tiles (lst_support = 0). */
++			attrib_list[i].value = profile == VAProfileAV1Profile0 ?
++				0 : VA_ATTRIB_NOT_SUPPORTED;
++			break;
+ 		default:
+ 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
+ 			break;
+@@ -176,6 +181,9 @@ vpu_vaCreateConfig(VADriverContextP ctx, VAProfile profile,
+ 		if (attrib_list[i].type == VAConfigAttribDecProcessing &&
+ 		    attrib_list[i].value)
+ 			return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
++		if (attrib_list[i].type == VAConfigAttribDecAV1Features &&
++		    attrib_list[i].value)
++			return VA_STATUS_ERROR_INVALID_VALUE;	/* large-scale tiles */
+ 	}
+ 
+ 	*config_id = ++dd->config_id;
+diff --git a/test/codec/test_codec.c b/test/codec/test_codec.c
+index dafdbff..38b2cb9 100644
+--- a/test/codec/test_codec.c
++++ b/test/codec/test_codec.c
+@@ -3,6 +3,7 @@
+ #include <assert.h>
+ #include <errno.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "codec/codec.h"
+@@ -12,7 +13,7 @@ static void test_registry(void)
+ 	enum vpu_codec_id id;
+ 	enum vpu_pixel_format format;
+ 
+-	assert(vpu_codec_profile_count() == 7);
++	assert(vpu_codec_profile_count() == 8);
+ 	assert(vpu_codec_profile_info(VAProfileH264High, &id, &format,
+ 				       NULL) == 0);
+ 	assert(id == VPU_CODEC_H264 && format == VPU_PIXEL_FORMAT_NV12);
+@@ -117,12 +118,130 @@ static void test_hevc_access_unit(void)
+ 	vpu_codec_destroy(codec);
+ }
+ 
++static void av1_picture(VADecPictureParameterBufferAV1 *p, unsigned int type,
++			int show, VASurfaceID target, unsigned int order_hint)
++{
++	memset(p, 0, sizeof(*p));
++	p->profile = 0;
++	p->bit_depth_idx = 0;
++	p->seq_info_fields.fields.subsampling_x = 1;
++	p->seq_info_fields.fields.subsampling_y = 1;
++	p->seq_info_fields.fields.enable_order_hint = 1;
++	p->seq_info_fields.fields.enable_cdef = 1;
++	p->order_hint_bits_minus_1 = 6;
++	p->matrix_coefficients = 2;
++	p->current_frame = target;
++	p->frame_width_minus1 = 1919;
++	p->frame_height_minus1 = 1079;
++	p->tile_cols = 1;
++	p->tile_rows = 1;
++	p->pic_info_fields.bits.frame_type = type;
++	p->pic_info_fields.bits.show_frame = show;
++	p->pic_info_fields.bits.uniform_tile_spacing_flag = 1;
++	p->base_qindex = 100;
++	p->order_hint = order_hint;
++	p->interp_filter = 4;
++	p->primary_ref_frame = type == 0 ? 7 : 0;
++	for (unsigned int i = 0; i < 8; i++)
++		p->ref_frame_map[i] = VA_INVALID_SURFACE;
++	for (unsigned int i = 0; i < 7; i++) {
++		p->wm[i].wmmat[2] = 65536;
++		p->wm[i].wmmat[5] = 65536;
++	}
++}
++
++static int av1_render_picture(struct vpu_codec *codec,
++			      const VADecPictureParameterBufferAV1 *p,
++			      int data_first)
++{
++	static const uint8_t tile[] = { 0x11, 0x22, 0x33, 0x44 };
++	VASliceParameterBufferAV1 slice;
++
++	memset(&slice, 0, sizeof(slice));
++	slice.slice_data_size = sizeof(tile);
++	slice.slice_data_flag = VA_SLICE_DATA_FLAG_ALL;
++	vpu_codec_begin_picture(codec);
++	assert(vpu_codec_render(codec, VAPictureParameterBufferType, p,
++				 sizeof(*p), 1) == 0);
++	if (data_first)	/* Chromium order */
++		assert(vpu_codec_render(codec, VASliceDataBufferType, tile,
++					 sizeof(tile), 1) == 0);
++	assert(vpu_codec_render(codec, VASliceParameterBufferType, &slice,
++				 sizeof(slice), 1) == 0);
++	if (!data_first)	/* FFmpeg order */
++		assert(vpu_codec_render(codec, VASliceDataBufferType, tile,
++					 sizeof(tile), 1) == 0);
++	return 0;
++}
++
++static void test_av1(void)
++{
++	VADecPictureParameterBufferAV1 p;
++	struct vpu_codec_access_unit unit;
++	struct vpu_codec *codec;
++	enum vpu_codec_id id;
++	enum vpu_pixel_format format;
++
++	/* Default off: the profile is unknown without IRIS_VAAPI_AV1=1. */
++	unsetenv("IRIS_VAAPI_AV1");
++	assert(vpu_codec_profile_info(VAProfileAV1Profile0, NULL, NULL, NULL) ==
++	       -ENOTSUP);
++	assert(!vpu_codec_create(VAProfileAV1Profile0, 1920, 1080));
++	setenv("IRIS_VAAPI_AV1", "1", 1);
++	assert(vpu_codec_profile_info(VAProfileAV1Profile0, &id, &format, NULL) == 0);
++	assert(id == VPU_CODEC_AV1 && format == VPU_PIXEL_FORMAT_NV12);
++	assert(vpu_codec_profile_at(7) == VAProfileAV1Profile0);
++
++	codec = vpu_codec_create(VAProfileAV1Profile0, 1920, 1080);
++	assert(codec);
++
++	/* Shown key frame: TD, sequence header, frame OBU ending in the tile. */
++	av1_picture(&p, 0, 1, 10, 0);
++	av1_render_picture(codec, &p, 1);
++	assert(vpu_codec_build_access_unit(codec, &unit) == 0);
++	assert(unit.random_access && unit.new_sequence);
++	assert(unit.size > 8 && unit.data[0] == 0x12 && unit.data[1] == 0x00);
++	assert(unit.data[2] == 0x0a);	/* OBU_SEQUENCE_HEADER, has_size */
++	assert(unit.data[4 + unit.data[3]] == 0x32);	/* OBU_FRAME */
++	assert(!memcmp(unit.data + unit.size - 4, "\x11\x22\x33\x44", 4));
++	vpu_codec_finish_picture(codec);
++
++	/* Inter frame on the key frame: no new sequence header. */
++	av1_picture(&p, 1, 1, 11, 1);
++	for (unsigned int i = 0; i < 8; i++)
++		p.ref_frame_map[i] = 10;
++	av1_render_picture(codec, &p, 0);
++	assert(vpu_codec_build_access_unit(codec, &unit) == 0);
++	assert(!unit.random_access && !unit.new_sequence);
++	assert(unit.data[2] == 0x32);
++	vpu_codec_finish_picture(codec);
++
++	/* A reference the firmware DPB never received is rejected. */
++	av1_picture(&p, 1, 1, 12, 2);
++	for (unsigned int i = 0; i < 8; i++)
++		p.ref_frame_map[i] = 99;
++	av1_render_picture(codec, &p, 0);
++	assert(vpu_codec_build_access_unit(codec, &unit) == -EINVAL);
++	vpu_codec_begin_picture(codec);
++
++	/* 10-bit and film grain are refused in this build. */
++	av1_picture(&p, 0, 1, 13, 0);
++	p.bit_depth_idx = 1;
++	av1_render_picture(codec, &p, 0);
++	assert(vpu_codec_build_access_unit(codec, &unit) == -ENOTSUP);
++	vpu_codec_begin_picture(codec);
++
++	vpu_codec_destroy(codec);
++	unsetenv("IRIS_VAAPI_AV1");
++}
++
+ int main(void)
+ {
+ 	test_registry();
+ 	test_vp9();
+ 	test_h264_dispatch();
+ 	test_hevc_access_unit();
++	test_av1();
+ 	puts("codec abstraction: ok");
+ 	return 0;
+ }
+-- 
+2.43.0
+

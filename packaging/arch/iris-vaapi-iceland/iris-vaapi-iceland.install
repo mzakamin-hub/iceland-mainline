@@ -1,0 +1,15 @@
+# the running system: dma-heap mode / ACL now, decode order for the next decoder session (read when an instance
+# opens); a kernel without the parameter keeps its behaviour
+_iris_on() {
+  udevadm control --reload-rules >/dev/null 2>&1 || :
+  udevadm trigger --subsystem-match=dma_heap --action=change >/dev/null 2>&1 || :
+  p=/sys/module/qcom_iris/parameters/decode_order_output
+  [ -w $p ] && echo Y > $p 2>/dev/null || :
+}
+post_install() { _iris_on; }
+post_upgrade() { _iris_on; }
+post_remove() {
+  udevadm control --reload-rules >/dev/null 2>&1 || :
+  p=/sys/module/qcom_iris/parameters/decode_order_output
+  [ -w $p ] && echo N > $p 2>/dev/null || :
+}
