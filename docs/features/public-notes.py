@@ -7,7 +7,7 @@
 # A working row without an entry here is listed with its internal note, cleaned of run ids; build.py warns about it.
 # Keep the entries in sync when a matrix-*.py script adds, renames or re-words a working row.
 
-PUBLIC_STATUS = ("The project's tablet runs Arch Linux ARM with KDE Plasma 6.8 on Wayland (Plasma Login Manager), booted ABL -> U-Boot (boot_b) -> GRUB -> kernel. Current kernel: kernel 7.4.0-rc4-iceland-01008 (q92n, the patch queue on Linux v7.4-rc4; iceland-linux branch iceland-7.4-rc4, release q92n with the signed Arch package linux-iceland-q92n). Packages on the tablet: iceland-device 0.28.53-29 with iceland-device-kde, iceland-ppd 1.0-5, iceland-firmware 11.A.38.6, U-Boot install build v7.")
+PUBLIC_STATUS = ("The project's tablet runs Arch Linux ARM with KDE Plasma 6.8 on Wayland (Plasma Login Manager), booted ABL -> U-Boot (boot_b) -> GRUB -> kernel. Current kernel: kernel 7.4.0-rc7-iceland-01074 (q92x2, the patch queue on Linux v7.4-rc7; iceland-linux branch iceland-7.4-rc7, tag q92x2 with the Arch package linux-iceland-q92x2). Packages on the tablet: iceland-device 0.28.53-32 with iceland-device-kde, iceland-ppd 1.0-5, iceland-firmware 11.A.38.6, U-Boot install build v7.")
 
 PUBLIC = {
 # Boot & platform
@@ -18,7 +18,7 @@ PUBLIC = {
     "Boots the Linux disk image from its own partition (named “fedora”) when there is one, else from userdata.",
 "Linux 7.4 base (linux-next) through EFI": (
     "Linux (7.4 base)",
-    "Linux with the Pad 4 patch queue on Linux v7.4 boots through U-Boot's EFI, shim and GRUB. The current kernel is q92n (7.4.0-rc4-iceland-01008, iceland-linux branch iceland-7.4-rc4, release q92n with the Arch package linux-iceland-q92n); q92n adds DisplayPort MST for USB-C docks. Since q91c: GPU recovery without deadlock, Night Light, faster sleep on cover close, Bluetooth / Wi-Fi robustness fixes and the USB connector temperature; q91n adds 25 security fixes from mainline and Qualcomm remoteproc / smem bounds checks."),
+    "Linux with the Pad 4 patch queue on Linux v7.4 boots through U-Boot's EFI, shim and GRUB. The current kernel is q92x2 (7.4.0-rc7-iceland-01074, iceland-linux branch iceland-7.4-rc7, tag q92x2 with the Arch package linux-iceland-q92x2); it brings the sound card back after a DSP restart. q92n added DisplayPort MST for USB-C docks. Since q91c: GPU recovery without deadlock, Night Light, faster sleep on cover close, Bluetooth / Wi-Fi robustness fixes and the USB connector temperature; q91n adds 25 security fixes from mainline and Qualcomm remoteproc / smem bounds checks."),
 "Internal storage (UFS 4)": 
     "UFS 4 with 4 KiB blocks in MCQ mode (9 hardware queues per LUN), about 2.3 GB/s direct read. The installed root is a btrfs subvolume (zstd compression) on the Linux disk image; with iceland-device's device-mapper option (iceland.carrier.map=dm) TRIM reaches the flash (fstrim, btrfs discard=async). The LUNs use the none I/O scheduler.",
 "Hardware watchdog":
@@ -88,21 +88,23 @@ PUBLIC = {
     "Works in tablet mode, with the panel's landscape mount matrix, without display glitches while the sensor streams (fixed in kernel q90d). KDE Plasma rotates only in tablet mode by default; with a keyboard case attached, untick “Only when in tablet mode” in Display Configuration to keep rotating.",
 # Graphics & compute
 "Adreno 840 GPU, GLES 3.2": 
-    "OpenGL 4.6 / OpenGL ES 3.2 on Mesa 26.3 (our build with the freedreno / turnip / ir3 fixes for the A8xx), with no GPU faults in the test runs. The GPU runs the vendor firmware GMU v5.3.33 / SQE 0x094 with GPU preemption on; stock's firmware v5.3.39 is also packaged and runs cleanly with preemption off. The GPU's current limiter (CLX) is on (iceland-device 0.28-32).",
+    "OpenGL 4.6 / OpenGL ES 3.2 (and EGL) on Mesa 27.0 (mesa-iceland, a development snapshot of 15 Dec 2026 with the freedreno / turnip / ir3 fixes for the A8xx and Adreno 840 occupancy and wave-pair tuning), with no GPU faults under sustained load. OpenCL works through Rusticl. The GPU runs the vendor firmware GMU v5.3.33 / SQE 0x094 with GPU preemption on; stock's firmware v5.3.39 is also packaged and runs cleanly with preemption off. The GPU's current limiter (CLX) is on (iceland-device 0.28-32).",
 "GNOME and Wayland drawn by the GPU": (
     "Desktop drawn by the GPU",
     "The Wayland desktop (KWin) is drawn by the GPU; buffers from other devices (video, shared memory) show correctly."),
 "GPU correctness, WebGL, stress": 
     "dEQP: Vulkan 34,650 cases with 2 failures, GLES 34,950 cases with 53 failures, 0 crashes; 193 of 196 WebGL test pages pass; a 90 s stress run had 0 GPU faults. Firefox renders normally; Chromium WebGL ran 180 s without a GPU-process crash with GPU preemption on. A GPU hang is recovered: the GPU is reset and the desktop keeps running (3 of 3 forced recoveries on kernel q91k).",
 "Vulkan": 
-    "Vulkan 1.4 through turnip (mesa-iceland, Mesa 26.3); vkcube and vkmark run.",
+    "Vulkan 1.4 through turnip on the Adreno 840 (mesa-iceland, Mesa 27.0 development snapshot, driver iceland1); vkcube and vkmark run.",
 "Hardware video decoding": 
     "H.264, HEVC up to 4K, VP9 (also 10-bit) and AV1 decode in hardware through the kernel's V4L2 video driver, bit-exact against Android's reference vectors.",
 "Hardware video encoding": 
     "H.264 and HEVC encode in hardware through the kernel's V4L2 video driver (decoded back 30 of 30 frames, PSNR about 50 dB).",
 "NPU (Hexagon on the CDSP)":
-    "The CDSP runs the tablet's own firmware; FastRPC programs run in an unsigned process and the NPU runtime library "
-    "loads. Idle, it sleeps without blocking deep sleep.",
+    "The CDSP runs the tablet's own firmware; FastRPC programs (fastrpc-iceland: upstream qualcomm/fastrpc plus a capability-store "
+    "patch) run on it from Linux in an unsigned process, with up to 3.5 GiB of shared buffers; the udmabuf rpcmem backend "
+    "(FASTRPC_RPCMEM_BACKEND=udmabuf) lets O_DIRECT file reads go straight into DSP-shared memory at about 3.1 GB/s. The NPU "
+    "runtime library loads. Idle, it sleeps without blocking deep sleep.",
 # Audio
 "DSP audio + sound card":
     "The ADSP-based sound card comes up at boot and stays present.",
@@ -204,7 +206,7 @@ PUBLIC = {
     "A hwmon driver for the PMK8850 telemetry gives energy and power of 7 rails; it costs nothing in sleep.",
 # Sensors & camera
 "Rear flash LEDs":
-    "Both LEDs work as a torch.",
+    "Both LEDs work as a torch; KDE switches it on and off at stock's current cap, and it switches itself off automatically.",
 "Accelerometer, compass, light / proximity": 
     "All four sensor types appear at boot through the ADSP sensor hub (hexagonrpc, libssc, iio-sensor-proxy-iceland 3.9-14). The stream stops across sleep, the light sensor is filtered to steady values, and the login screen no longer holds the light sensor.",
 "Gyroscope (sensor hub)":
@@ -217,7 +219,7 @@ PUBLIC = {
     "linux-iceland packages install side by side with pacman: iceland-coexist's hooks write the kernel, its initramfs and device tree with a new GRUB entry, the default entry changes only when you choose it, and iceland-oneshot boots a new kernel once. The camera and backlight modules are included; no firmware is inside."),
 "Device package (iceland-device 0.28-32)": (
     "Device package (iceland-device)",
-    "iceland-device 0.28.53-29 (with iceland-device-kde) carries the tablet's settings: the battery guard, the thermal policy, the sound profile (speakers, headphones, DisplayPort audio, the microphones and the PipeWire clock domains), the memory settings, the sensor and Bluetooth address services, the cover detector, the power-key handling, the GPU firmware choice, the refresh-rate switch, the power-saving boot options, automatic brightness by default and the device-mapper option that lets TRIM reach the flash."),
+    "iceland-device 0.28.53-32 (with iceland-device-kde) carries the tablet's settings: the battery guard, the thermal policy, the sound profile (speakers, headphones, DisplayPort audio, the microphones and the PipeWire clock domains), the memory settings, the sensor and Bluetooth address services, the cover detector, the power-key handling, the GPU firmware choice, the refresh-rate switch, the power-saving boot options, automatic brightness by default, the torch switch in KDE and the device-mapper option that lets TRIM reach the flash."),
 "Stock-values audit":
     "1,249 values compared with stock: nothing above stock in the battery, charger, thermal, CPU or GPU tables, and "
     "all six amplifiers at stock.",

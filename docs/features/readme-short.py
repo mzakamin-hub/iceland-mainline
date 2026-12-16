@@ -53,15 +53,15 @@ SHORT = {
 "Tablet as touchpad and keyboard (DexHid)": "The tablet as touchpad and keyboard for a monitor, or as USB keyboard and mouse for another PC.",
 "Night Light": "KWin's Night Light tints the screen warm in the evening.",
 # Graphics & compute
-"Adreno 840 GPU, GLES 3.2": "OpenGL 4.6 / OpenGL ES 3.2 on Mesa with GPU preemption, without GPU faults.",
+"Adreno 840 GPU, GLES 3.2": "OpenGL 4.6 / OpenGL ES 3.2 on Mesa with GPU preemption, without GPU faults; OpenCL through Rusticl.",
 "Desktop drawn by the GPU": "The desktop is drawn by the GPU; video and shared buffers show correctly.",
 "GPU correctness, WebGL, stress": "Passes the GL / Vulkan conformance suites almost fully; WebGL works; GPU hangs are recovered.",
 "Vulkan": "Vulkan 1.4 through Mesa's turnip driver.",
 "Hardware video decoding": "H.264, HEVC, VP9 and AV1 decode in hardware through the kernel's V4L2 video driver.",
 "Hardware video encoding": "H.264 and HEVC encode in hardware.",
-"NPU (Hexagon on the CDSP)": "The NPU's DSP runs, and its runtime library loads.",
+"NPU (Hexagon on the CDSP)": "FastRPC programs run on the NPU's DSP from Linux, and its runtime library loads.",
 # Audio
-"DSP audio + sound card": "The sound card comes up at boot and stays present.",
+"DSP audio + sound card": "The sound card comes up at boot, stays present and comes back after a DSP restart.",
 "Speakers and microphones in the sound settings": "Speakers, headphones, DisplayPort audio and microphones appear in the sound settings.",
 "Microphones (2)": "Both microphones work, with echo cancellation and noise suppression by default.",
 "Echo cancellation and loopback sound test": "Echo cancellation on the microphone, with a limiter so the output does not clip.",
@@ -110,7 +110,7 @@ SHORT = {
 "Deep sleep, overnight drain about 0.35 %/h": "Deep sleep drains about 0.35 % of the battery per hour.",
 "Per-rail power telemetry (PMIC)": "Power use of 7 supply rails can be read.",
 # Sensors & camera
-"Rear flash LEDs": "Both flash LEDs work as a torch.",
+"Rear flash LEDs": "Both flash LEDs work as a torch; KDE switches it on and off.",
 "Accelerometer, compass, light / proximity": "Accelerometer, compass, light and proximity sensors work.",
 "Gyroscope (sensor hub)": "The gyroscope works.",
 "Cameras (13 MP rear, 8 MP front)": "The 13 MP rear and 8 MP front cameras stream and switch, with the right orientation.",
