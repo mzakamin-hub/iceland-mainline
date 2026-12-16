@@ -103,38 +103,38 @@ How the credit is kept:
 
 ### All authors of picked kernel commits
 
-Every non-project author of a commit in the current queue (q92n on v7.4-rc4), alphabetical; the commits themselves
+Every non-project author of a commit in the current queue (q92x2 on v7.4-rc7), alphabetical; the commits themselves
 carry the details. Co-developers named in `Co-developed-by` trailers are included.
 
-Abel Vesa, Abhinaba Rakshit, Abhinav Kumar, Ajay Kumar Nandam, Akhil P Oommen, Alice Ryhl, Amara Madhusudanarao,
-Amir Vajid, Anandu Krishnan E, Ananthu C V, Andrey Karelin, Anfernee Cao, Anjelique Melendez, Anna Maniscalco,
-Anton Protopopov, Anup Vishwakarma, Ard Biesheuvel, Armada, Arun Iyengar, Atiya Kailany, Atul Akella, Baochen Qiang,
-Bart Van Assche, Bartosz Golaszewski, Bean Huo, Bibek Kumar Patro, Birk Skyum, Brandon Williams, Breno Leitao,
-Burke Cates, Cen Zhang, Changyul Lee, Chris Wiseman, Chrispine Tinega, Christian Loehle, Christian Schmidbauer,
-Christopher Griffin, Connor Abbott, Dale Whinham, Daniel Lezcano, DANIIL, David Heidelberg, David Hildenbrand (Arm),
-David Vornholt, Deepak Kumar Singh, Dmitry Baryshkov, Doctor Logix, Edouard Durand, Elson Serrao, EMCP333,
-Fabricio Akio, Felipe Infante de Castro, Fenglin Wu, François Roux, Fuad Tabba, Gaole Zhang, Geert Uytterhoeven,
-getfeus, gh123man, Gianni Spadoni, Gopi Chandra Sekhar Reddy Kanala, Gopikrishna Garmidi, Griffin Kroah-Hartman,
-Guangshuo Li, Guo Chen, Hangtian Zhu, Hangxiang Ma, Haobo Cheng, Haoxiang Li, HOYOUNG SEO, Hungyu Lin, Ian Rogers,
-Igor Borodin, Igor Opaniuk, Ingo A. Kubbilun, Iranna Mundaganur, jaewun, Jan Sebastian Götte, Jean-Francois Bobier,
-Jesse Casco, Jeuk Kim, Jia Yang, Jiale Yao, Jianping Li, Jie Zhang, Jignesh Patel, Jingyi Wang, Jishnu Prakash,
-Jiwoo Kim, Jizhou Tong, John Stockdale, Jonathan Wolf, Joonhoe Kim, Jorge Ramirez-Ortiz,
-Jose Ignacio Tornos Martinez, Julius Bairaktaris, Jun Nie, Jure Rebernik, Kaiqian Zhu, Kenneth Kabogo, Konrad Dybcio,
-Krishna Chaitanya Chundru, Krishna Kurapati, Krzysztof Kozlowski, Kuldeep Singh, Lad Prabhakar, Lee Jones,
-Loic Poulain, Lorenzo Bianconi, Lorenzo Golluscio, Luiz Augusto von Dentz, Manivannan Sadhasivam, map220v,
-Marek Szyprowski, Mark Pearson, Matthew Brost, Maulik Shah, Miaoqing Pan, Michael Auer, Michael Burch,
-Michael McAllister, millia ampora (dappermint), Mohammed AlHashim, Mohammed Alquraini, Muhammad Huda Nugroho,
-Mukesh Kumar Savaliya, naidu nama, Neil Armstrong, Nhat Pham, Nick Rogers, Nico Angelo Dela Cruz, Nitin Rawat,
-Oleg Keri, Oleksandr Suvorov, Perry Dale, Peter Chen, Philip Radford, Philipp Stanner, Pragnesh Papaniya,
-Prakash Gupta, Prashanth K, Praveen Talari, Qiang Yu, Qianhui Xu, Rafael J. Wysocki, Rahul Pon,
-Ramakrishna Gottimukkula, Ramón Jesús Miranda, Rob Clark, Robert Ijtsma, Rupesh Majhi, Saim Shujah,
-Salendarsingh Gaud, Sam Day, Samuel Wu, Sarannya S, Saurabh Sengar, Shakeel Butt, Shawn Guo, Shawn Lin, Shenghan Gao,
-Shirong Zhao, Shivendra Pratap, Sibi Sankar, slwyts, Sreeraj S Kurup, Stanley Jhu, Sudeep Holla, Tapas Rana,
-Teguh Sobirin, Tejun Heo, Thomas Fourier, Travis Geisinger, Tvrtko Ursulin, Val Packett, Varadarajan Narayanan,
-Venkat Yadlapati, Venkata Siva Pavan KumarVenkatapatigari, Victor Fuentes, Vikash Garodia, Viken Dadhaniya,
-virtudude, Vishnu Reddy, Vishnu Santhosh, Vitor Soares, Vladimir Bely, Vladimir Zapolskiy, Vladyslav Tymoshchuk,
-Vsevolod Nevorotov, Wang Haoran, Wangao Wang, Wentao Liang, Wondertan, Xi Zhang, Xilin Wu, Xin Liu, Xu Qianhui,
-Xu Rao, Yaohan Li, Yibo Wang, Yongxing Mou, Yu Zhang, yzddmr6, zhangchujun, Zhao Feng, Zhao Li.
+Abel Vesa, Abhinaba Rakshit, Abhinav Kumar, Ajay Kumar Nandam, Akhil P Oommen, Alexandru Andrieș, Alice Ryhl, Amara
+Madhusudanarao, Amir Vajid, Anandu Krishnan E, Ananthu C V, Andrey Karelin, Anjelique Melendez, Anna Maniscalco,
+Anthony Pighin (Nokia), Anton Protopopov, Anup Vishwakarma, Armada, Arun Iyengar, Atiya Kailany, Atul Akella, Baochen
+Qiang, Bartosz Golaszewski, Bean Huo, Bibek Kumar Patro, Birk Skyum, Brandon Williams, Brian Kao, Burke Cates, Cen
+Zhang, Changyul Lee, Cheng Jiang, Chia-Lin Kao (AceLan), Chris Wiseman, Chrispine Tinega, Christian Loehle, Christian
+Schmidbauer, Christopher Griffin, Christopher Obbard, Cunhao Lu, Dale Whinham, Daniel Lezcano, DANIIL, David
+Heidelberg, David Hildenbrand (Arm), David Vornholt, Deepak Kumar Singh, Dmitry Baryshkov, Doctor Logix, Edouard
+Durand, Elson Serrao, EMCP333, Fabricio Akio, Faisal Hassan, Fan Wu, Felipe Infante de Castro, Fenglin Wu, François
+Roux, Fuad Tabba, Gaole Zhang, Geert Uytterhoeven, getfeus, gh123man, Gianni Spadoni, Gopi Chandra Sekhar Reddy
+Kanala, Gopikrishna Garmidi, Griffin Kroah-Hartman, Guangshuo Li, Guo Chen, Hangtian Zhu, Hangxiang Ma, Haoxiang Li,
+HOYOUNG SEO, Hungyu Lin, Ian Rogers, Igor Borodin, Igor Opaniuk, Ingo A. Kubbilun, Iranna Mundaganur, jaewun,
+Jean-Francois Bobier, Jesse Casco, Jeuk Kim, Jia Yang, Jiale Yao, Jianping Li, Jignesh Patel, Jingyi Wang, Jishnu
+Prakash, Jiwoo Kim, Jizhou Tong, John Stockdale, JohnTheFarm3r, Jonathan Wolf, Joonhoe Kim, Jorge Ramirez-Ortiz, Jose
+Ignacio Tornos Martinez, Juan Yescas, Julius Bairaktaris, Jun Nie, Jure Rebernik, Kaiqian Zhu, Kenneth Kabogo, Konrad
+Dybcio, Krishna Chaitanya Chundru, Krishna Kurapati, Krzysztof Kozlowski, Kuldeep Singh, Lee Jones, Loic Poulain,
+Lorenzo Bianconi, Luiz Augusto von Dentz, Luke Johnson, Manivannan Sadhasivam, map220v, Marek Szyprowski, Mark
+Pearson, Matthew Brost, Miaoqing Pan, Michael Auer, Michael Burch, Michael McAllister, millia ampora (dappermint),
+Mohammed AlHashim, Mohammed Alquraini, Muhammad Huda Nugroho, Mukesh Kumar Savaliya, Nabige Aala, naidu nama, Neil
+Armstrong, Nick Rogers, Nico Angelo Dela Cruz, Nitin Rawat, Oleg Keri, Oleksandr Suvorov, Pankaj Patil, Perry Dale,
+Peter Chen, Philip Radford, Philipp Stanner, Pragnesh Papaniya, Prakash Gupta, Prashanth K, Praveen Talari, Qiang Yu,
+Qianhui Xu, Rafael J. Wysocki, Rahul Pon, Ramakrishna Gottimukkula, Ramón Jesús Miranda, Ravi Hothi, Rob Clark, Robert
+Ijtsma, Roopak Houji, Rupesh Majhi, Saim Shujah, Salendarsingh Gaud, Sam Day, Samuel Wu, Sarannya S, Shawn Guo, Shawn
+Lin, Shenghan Gao, Shirong Zhao, Shivendra Pratap, Sibi Sankar, slwyts, Sreeraj S Kurup, Srinivas Kandagatla, Tapas
+Rana, taygoth, Teguh Sobirin, TheMojoMan, Thinh Nguyen, Travis Geisinger, Tvrtko Ursulin, Val Packett, Varadarajan
+Narayanan, Venkat Yadlapati, Venkata Siva Pavan KumarVenkatapatigari, Victor Fuentes, Vikash Garodia, Viken Dadhaniya,
+Vinayak Katoch, virtudude, Vishnu Reddy, Vishnu Santhosh, Vitor Soares, Vladimir Bely, Vladimir Zapolskiy, Vladyslav
+Tymoshchuk, Vsevolod Nevorotov, Wang Haoran, Wangao Wang, Wentao Liang, Wondertan, Xi Zhang, Xilin Wu, Xin Liu, Xu
+Qianhui, Xu Rao, Yaohan Li, Yibo Wang, Yongxing Mou, Yu Zhang, Yuanjie Yang, yzddmr6, yzddMr6, Zhao Feng, Zhao Li,
+Zhongyuan Zhang, Zijun Hu.
 
 ## Boot
 

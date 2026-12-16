@@ -268,7 +268,7 @@ KDE**: every step below is **manual**.
    project's packages from `packaging/arch` ([section 2](#2-build-from-source)): `iceland-device`,
    `iceland-device-kde`, `iceland-ppd`, `iceland-coexist`, `qbootctl`, `mesa-iceland` (with the `vulkan-*-iceland`
    packages), `hexagonrpc`, `libssc`, `iio-sensor-proxy-iceland`, `libcamera-iceland`, `upower-iceland`, plus
-   `iceland-firmware` and the kernel package `linux-iceland-q92n` ([section 2](#2-build-from-source)). `networkmanager-p2p` is only needed for DexHid's wireless
+   `iceland-firmware` and the kernel package `linux-iceland-q92x2` ([section 2](#2-build-from-source)). `networkmanager-p2p` is only needed for DexHid's wireless
    display. Do not install `mkinitcpio`, `linux-aarch64`, `limine` or any other boot loader or UKI tool.
 2. *Unit-specific files* (manual). The sensor hub's DSP files, the sensor calibration and the Bluetooth address
    belong to one tablet: take them read-only from your own tablet's partitions. They are never published.
@@ -276,7 +276,7 @@ KDE**: every step below is **manual**.
    shim and GRUB 2.16 and the ext4 boot file system were kept, and the Arch root was unpacked into the btrfs
    subvolumes. A new image needs the same three partitions; there is no tested recipe yet for making one from
    scratch.
-4. *The kernel entry.* Installing `linux-iceland-q92n` with `iceland-coexist` present writes the kernel, its initramfs and
+4. *The kernel entry.* Installing `linux-iceland-q92x2` with `iceland-coexist` present writes the kernel, its initramfs and
    device tree into the boot file system and a new BLS entry; it never changes the default entry.
 5. *Test tethered.* Write the image to the partition that holds it, then RAM-boot U-Boot (`fastboot boot
    u-boot-iceland-v7.img`) until the system reaches the Plasma Login Manager reliably. `iceland-device-kde` does not
@@ -295,11 +295,16 @@ internal partitions read-only.
 ### 2. Build from source
 
 **Kernel.** The patch queue, its build scripts, its config and the Arch package are in
-[iceland-linux](https://github.com/mzakamin-hub/iceland-linux). The current kernel is
-[q92n](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92n) (`7.4.0-rc4-iceland-01008`, branch `iceland-7.4-rc4`, tag `q92n`, the queue on Linux `v7.4-rc4`), the
-kernel the project's tablet runs. Its release has the signed Arch package `linux-iceland-q92n-7.4.0rc4.01008.g8132efa41eb1-1-aarch64.pkg.tar.zst`
-(with `.sig`), the project's public key `iceland-project-key.asc`, the optional headset device tree, the source tarball and
-`SHA256SUMS`:
+[iceland-linux](https://github.com/mzakamin-hub/iceland-linux). The current kernel is q92x2
+(`7.4.0-rc7-iceland-01074`, branch `iceland-7.4-rc7`, tag `q92x2`, the queue on Linux `v7.4-rc7`), the kernel the
+project's tablet runs. It has no release yet: build it from tag `q92x2` with `packaging/arch/linux-iceland/PKGBUILD`.
+The project's packages from q92x2 on are signed with the key in [keys/](keys/iceland-pkg-2026-12-15.pub.asc)
+(fingerprint `48B808A99063D842955361C791473B971D63357D`).
+
+The newest kernel release is [q92n](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92n)
+(`7.4.0-rc4-iceland-01008`, branch `iceland-7.4-rc4`). Its release has the signed Arch package
+`linux-iceland-q92n-7.4.0rc4.01008.g8132efa41eb1-1-aarch64.pkg.tar.zst` (with `.sig`), the earlier project key
+`iceland-project-key.asc`, the optional headset device tree, the source tarball and `SHA256SUMS`:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
@@ -307,10 +312,10 @@ sudo pacman-key --add iceland-project-key.asc   # then: sudo pacman-key --lsign-
 sudo pacman -U linux-iceland-q92n-7.4.0rc4.01008.g8132efa41eb1-1-aarch64.pkg.tar.zst
 ```
 
-To build it yourself, use `packaging/arch/linux-iceland/PKGBUILD` on the `iceland-7.4-rc4` branch: its header
-describes the cross build on a PC (`scripts/prepare.sh` + `kbuild.sh`, then `makepkg` in an aarch64 container) and
-the native `makepkg` build on an aarch64 Arch system. Each queue has its own package name (`linux-iceland-q92n`), so
-kernels install side by side.
+To build a kernel yourself, use `packaging/arch/linux-iceland/PKGBUILD` on its branch: its header describes the cross
+build on a PC (`scripts/prepare.sh` + `kbuild.sh`, then `makepkg` in an aarch64 container) and the native `makepkg`
+build on an aarch64 Arch system. Each queue has its own package name (`linux-iceland-q92x2`), so kernels install side
+by side.
 
 **Packages.** Build `packaging/arch/*` in an Arch Linux ARM aarch64 environment. On an x86 PC a container works,
 for example rootless podman with qemu-user-static registered for aarch64:

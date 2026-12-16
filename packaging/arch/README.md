@@ -23,9 +23,12 @@ Device and boot:
 Graphics, sensors, camera, power, network (each replaces the Arch Linux ARM package of the same base name through
 `provides` / `conflicts`):
 
-- `mesa-iceland/`: Mesa 26.3.1 (git 6cd33b7) with the Adreno 840 turnip / ir3 / freedreno patches 9101-9142;
+- `mesa-iceland/`: Mesa 27.0 (main, git 471d3d2) with 16 Adreno 840 turnip / ir3 / freedreno patches;
   packages `mesa-iceland`, `vulkan-freedreno-iceland`, `vulkan-swrast-iceland`, `vulkan-virtio-iceland`,
   `opencl-mesa-iceland`.
+- `fastrpc-iceland/`: qualcomm/fastrpc (libcdsprpc and the FastRPC tools) with the board configuration and seven
+  patches, for FastRPC programs on the CDSP; `npu/` holds optional group and udev files for CDSP access outside
+  the seat.
 - `hexagonrpc/`, `libssc/`, `iio-sensor-proxy-iceland/`: the sensor-hub stack (FastRPC daemon, the SSC client
   library with the hall sensor, iio-sensor-proxy with the ssc patches).
 - `libcamera-iceland/`: libcamera 0.7.2 with the autofocus patches and the GPU soft ISP.
@@ -43,8 +46,8 @@ Not here: the firmware package (repository
 [iceland-linux](https://github.com/mzakamin-hub/iceland-linux)), the VM packages
 ([iceland-gvm](https://github.com/mzakamin-hub/iceland-gvm), [iceland-vms](https://github.com/mzakamin-hub/iceland-vms))
 and DroidLoom (its upstream pacman repository). The kernel's PKGBUILD is `packaging/arch/linux-iceland` in
-iceland-linux (branch `iceland-7.4-rc4`); the signed `linux-iceland-q92n` package is in its
-[q92n release](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92n).
+iceland-linux (branch `iceland-7.4-rc7`, tag `q92x2`; the newest released package, `linux-iceland-q92n`, is in the
+[q92n release](https://github.com/mzakamin-hub/iceland-linux/releases/tag/q92n) on branch `iceland-7.4-rc4`).
 
 Build them in an Arch Linux ARM aarch64 environment (a container under qemu-user on a PC works) with `makepkg`, sign
 the packages and the repository database with your own key (`makepkg --sign`, `repo-add -s`), and serve them as a

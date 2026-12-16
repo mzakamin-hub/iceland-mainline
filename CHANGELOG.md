@@ -4,6 +4,19 @@ Mainline Linux for the OnePlus Pad 4 (`iceland`). Newest first. Only released or
 entries before 26 Nov 2026 (the Fedora releases from 29 Sep to 14 Nov 2026) are in the git history of this file and
 on the releases page.
 
+## 2026-12-16 - kernel q92x2 on Linux v7.4-rc7; Mesa 27.0 snapshot, FastRPC, new signing key
+
+- Kernel q92x2 (`7.4.0-rc7-iceland-01074`, iceland-linux branch `iceland-7.4-rc7`, tag `q92x2`): the kernel the tablet
+  runs. The queue moved to Linux `v7.4-rc7`; new: the sound card comes back after a DSP restart, ath12k firmware
+  recovery fixes, Bluetooth across s2idle, FastRPC fixes, the GPU SMMU bandwidth vote and sleep / power fixes. No
+  release yet; build it from the tag.
+- The project's packages from 16 Dec 2026 on are signed with a new key, `keys/iceland-pkg-2026-12-15.pub.asc`
+  (fingerprint `48B808A99063D842955361C791473B971D63357D`).
+- NPU: FastRPC programs run on the CDSP from Linux; with the optional `npu` group files, NPU buffers up to 2 GiB map.
+- `packaging/arch`: iceland-device / iceland-device-kde 0.28.53-32, iceland-coexist 1.0.9-4, mesa-iceland
+  27.0.0_devel.git20261215.471d3d2-1, and the new fastrpc-iceland 0.0.1.r264.gcee3789-7.
+- Feature matrix r196 (106 working features).
+
 ## 2026-12-08 - kernel q92n released; two monitors through a USB-C MST dock
 
 - Kernel q92n (`7.4.0-rc4-iceland-01008`, iceland-linux branch `iceland-7.4-rc4`, tag `q92n`): the kernel the tablet
