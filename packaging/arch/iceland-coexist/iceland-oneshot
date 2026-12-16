@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# iceland-oneshot (iceland-coexist 1.0-4; 1.0-6: device-mapper partitions too): boot a test entry exactly ONCE on the
-# OnePlus Pad 4.
+# iceland-oneshot (iceland-coexist 1.0-4; 1.0-6: device-mapper partitions too; 1.0.9-4: 'default'): boot a test entry
+# exactly ONCE on the OnePlus Pad 4, and (1.0.9-4) the one sanctioned way to change the default entry.
 #
 # Why: GRUB (2.16, BLS) boots next_entry once and clears it with save_env - but on this tablet /boot is an ext4 INSIDE
 # the disk image in the UFS partition 'fedora' (loop0p2 under Linux), and GRUB cannot write through to it: save_env
@@ -42,8 +42,22 @@
 #        --promote: the old one kept as initramfs-K.img.pre-oneshot, the side one becomes initramfs-K.img;
 #        --undo: back to the kept one; --check FILE: does FILE carry the module and every firmware file of the current
 #   iceland-oneshot clear-initrd   (the initramfs unit)        iceland-oneshot consume   (the root unit)
+#   iceland-oneshot default ENTRY [--dry-run] [--expect SHA256]  |  default --undo [--dry-run] [--expect SHA256]  |  default --show
+#        (1.0.9-4) make ENTRY the GRUB default: saved_entry=ENTRY, nothing else. Only when /boot/loader/entries/ENTRY.conf
+#        exists, its linux / devicetree files are byte-identical (sha256) to the files the installed kernel package
+#        recorded (pacman's mtree), its initrd is non-empty and carries that kernel's modules, ENTRY is not already the
+#        default, the running boot is healthy (a plain boot of the current default's kernel, systemctl
+#        is-system-running = running, grubenv boot_success empty or 1) and no one-shot is armed (next_entry empty, no
+#        armed record). Written with env_edit (the same in-place write as arm / disarm) under $RS/default.lock; the
+#        old 1024 bytes are kept in /var/lib/iceland/oneshot/default/ with a record old / new; prints old -> new.
+#        --dry-run: every check, then the exact new block is built on a copy in /run/iceland and described (file,
+#        old / new saved_entry, unchanged variables, old / new sha256); the real grubenv is not written.
+#        --expect SHA256: write only if the new block's sha256 is SHA256 (the one the dry run showed).
+#        --undo: saved_entry back to the recorded old value (only if saved_entry is still the recorded new one;
+#        same entry checks, no health check: the undo is the way back from a bad default). next_entry is never
+#        touched; no grub-mkconfig / grub-install.
 # ICELAND_ROOT / ICELAND_EDITENV / ICELAND_CMDLINE / ICELAND_CARRIER / ICELAND_SCAN / ICELAND_LSINITRD /
-# ICELAND_DRACUT: test hooks (the PC self-test); empty on the tablet.
+# ICELAND_DRACUT / ICELAND_SYSSTATE / ICELAND_UNAME: test hooks (the PC self-test); empty on the tablet.
 set -u -o pipefail
 R=${ICELAND_ROOT:-}
 EDITENV=${ICELAND_EDITENV:-grub2-editenv}
@@ -273,5 +287,119 @@ initramfs)
 	*) die "initramfs --side | --promote | --undo | --check FILE" ;;
 	esac
 	exit 0 ;;
-*) sed -n '3,40p' "$0"; exit 2 ;;
+default)
+	# 1.0.9-4: the default entry (saved_entry) through this tool only. See the header.
+	DRY=0; SHOW=0; UNDO=0; ENT=""; EXPECT=""
+	dstop() { echo "DEFAULT-STOP $*"; die "$*"; }
+	while [ $# -gt 0 ]; do case "$1" in
+		--dry-run) DRY=1; shift ;; --show) SHOW=1; shift ;; --undo) UNDO=1; shift ;;
+		--expect) EXPECT=${2:-}; [ $# -ge 2 ] && shift 2 || shift ;;
+		-*) dstop "default: unknown option $1" ;;
+		*) [ -z "$ENT" ] || dstop "default: one ENTRY only ('$ENT', '$1')"; ENT=$1; shift ;; esac; done
+	DS=$ST/default; PDB=$R/var/lib/pacman/local
+	shaf() { sha256sum < "$1" 2>/dev/null | cut -c1-64; }
+	if [ "$SHOW" = 1 ]; then
+		s=$(env_get "$GENV" saved_entry); echo "saved_entry=$s"; echo "next_entry=$(env_get "$GENV" next_entry)"
+		echo "default linux: $(key "$E/$s.conf" linux 2>/dev/null)"
+		if [ -s "$DS/last" ]; then sed 's/^/last change: /' "$DS/last"; else echo "last change: none recorded"; fi
+		tail -n 5 "$DS/log" 2>/dev/null | sed 's/^/  log: /'
+		exit 0
+	fi
+	rootcheck
+	[ "$UNDO" = 1 ] && [ -n "$ENT" ] && dstop "--undo takes no ENTRY (it restores the recorded old saved_entry)"
+	[ "$UNDO" = 1 ] || [ -n "$ENT" ] || dstop "usage: iceland-oneshot default ENTRY [--dry-run] [--expect SHA256] | --undo [--dry-run] | --show"
+	case "$EXPECT" in ''|[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) dstop "--expect wants the sha256 the dry run printed" ;; esac
+	[ -z "$EXPECT" ] || [ ${#EXPECT} = 64 ] || dstop "--expect wants a 64-digit sha256"
+	[ -d "$E" ] && [ -f "$GENV" ] || dstop "no $E or $GENV"
+	mkdir -p "$RS" || dstop "no $RS"
+	exec 7> "$RS/default.lock" && flock -n 7 || dstop "another 'iceland-oneshot default' holds $RS/default.lock"
+	old=$(env_get "$GENV" saved_entry); nx=$(env_get "$GENV" next_entry)
+	# no one-shot armed: next_entry empty and no armed record
+	[ -z "$nx" ] || dstop "next_entry is set ($nx): a one-shot is armed or not consumed yet; boot it or 'iceland-oneshot disarm' first. Nothing written"
+	[ -s "$ST/armed" ] && dstop "a one-shot is recorded as armed ($ST/armed: $(sed -n 's/^entry=//p' "$ST/armed")); 'iceland-oneshot disarm' first. Nothing written"
+	echo "DEFAULT-CHECK armed PASS next_entry empty, no armed record"
+	if [ "$UNDO" = 1 ]; then
+		[ -s "$DS/last" ] || dstop "no record of a default change ($DS/last): nothing to undo"
+		rold=$(sed -n 's/^old=//p' "$DS/last"); rnew=$(sed -n 's/^new=//p' "$DS/last")
+		[ -n "$rold" ] || dstop "the record has no old saved_entry: nothing to undo to"
+		[ "$old" = "$rnew" ] || dstop "saved_entry is '$old', not the recorded new value '$rnew': the record is stale, nothing written"
+		ENT=$rold
+		echo "DEFAULT-CHECK record PASS last change $rold -> $rnew ($(sed -n 's/^time=//p' "$DS/last")): undo to $rold"
+	fi
+	case "$ENT" in ''|-*|*[!A-Za-z0-9._+-]*) dstop "ENTRY '$ENT': letters, digits . _ + - only" ;; "$PFX"*) dstop "ENTRY '$ENT' is a one-shot entry: never the default" ;; esac
+	[ "$ENT" != "$old" ] || dstop "$ENT is already the default (saved_entry): nothing to write"
+	# the entry and its files
+	f=$E/$ENT.conf; [ -f "$f" ] || dstop "no entry $f"
+	lin=$(key "$f" linux); ini=$(key "$f" initrd); dtb=$(key "$f" devicetree); opts=$(key "$f" options)
+	[ -n "$lin" ] && [ -n "$ini" ] && [ -n "$dtb" ] && [ -n "$opts" ] || dstop "$ENT.conf lacks linux / initrd / devicetree / options"
+	case " $opts " in *" root="*) ;; *) dstop "$ENT.conf options have no root=" ;; esac
+	case " $opts " in *" iceland.oneshot"*|*" iceland.rehearsal"*) dstop "$ENT.conf options carry iceland.oneshot / iceland.rehearsal: not a plain entry" ;; esac
+	kb=${lin##*/}; case "$kb" in vmlinuz-?*) K=${kb#vmlinuz-} ;; *) dstop "$ENT.conf linux '$lin' is not .../vmlinuz-<kernel release>" ;; esac
+	lf=$(bpath "$lin"); inf=$(bpath "$ini"); df=$(bpath "$dtb")
+	for p in "$lf" "$inf" "$df"; do [ -s "$p" ] || dstop "the entry's file $p is missing or empty"; done
+	echo "DEFAULT-CHECK entry PASS $ENT.conf: linux $lin, initrd $ini, devicetree $dtb"
+	# the kernel image = the installed package's (sha256 that pacman recorded in its mtree)
+	pf=$(grep -lxF -- "usr/lib/modules/$K/vmlinuz" "$PDB"/*/files 2>/dev/null | head -n 1)
+	[ -n "$pf" ] || dstop "no installed package owns usr/lib/modules/$K/vmlinuz"
+	pd=${pf%/files}; pn=${pd##*/}
+	mtsha() { zcat "$pd/mtree" 2>/dev/null | awk -v p="./$1" '$1 == p { for (i = 2; i <= NF; i++) if ($i ~ /^sha256digest=/) { sub(/^sha256digest=/, "", $i); print $i; exit } }'; }
+	ks=$(shaf "$lf"); kp=$(mtsha "usr/lib/modules/$K/vmlinuz")
+	[ -n "$kp" ] && [ "$ks" = "$kp" ] || dstop "$lf sha256 ${ks:0:16} is not the package's ($pn: ${kp:-no mtree record})"
+	echo "DEFAULT-CHECK kernel PASS $lin sha256 $ks = $pn usr/lib/modules/$K/vmlinuz"
+	# the device tree = a tree an installed package ships for this kernel (its own, or a DTB_VARIANT tree)
+	ds=$(shaf "$df"); dhit=""
+	for pf2 in $(grep -lF -e "usr/lib/modules/$K/dtb/" -e "usr/lib/iceland/dtb/$K/" "$PDB"/*/files 2>/dev/null); do
+		dhit=$(zcat "${pf2%/files}/mtree" 2>/dev/null | awk -v a="./usr/lib/modules/$K/dtb/" -v b="./usr/lib/iceland/dtb/$K/" -v s="sha256digest=$ds" '
+			(index($1, a) == 1 || index($1, b) == 1) { for (i = 2; i <= NF; i++) if ($i == s) { print substr($1, 3); exit } }')
+		[ -n "$dhit" ] && { pn2=${pf2%/files}; dhit="$dhit of ${pn2##*/}"; break; }
+	done
+	[ -n "$dhit" ] || dstop "$df sha256 ${ds:0:16} matches no device tree an installed package ships for $K"
+	echo "DEFAULT-CHECK dtb PASS $dtb sha256 $ds = $dhit"
+	# the initramfs: built on the tablet (no package sha): non-empty and carries this kernel's modules
+	command -v "$LSINITRD" > /dev/null 2>&1 || dstop "no $LSINITRD: the initramfs $inf cannot be inspected"
+	nm=$("$LSINITRD" "$inf" 2>/dev/null | grep -c "usr/lib/modules/$K/")
+	[ "${nm:-0}" -gt 0 ] || dstop "$inf carries no usr/lib/modules/$K/ (not this kernel's initramfs)"
+	echo "DEFAULT-CHECK initrd PASS $ini $(stat -L -c %s "$inf") bytes, sha256 $(shaf "$inf"), $nm entries of usr/lib/modules/$K/, one-shot clear unit: $(has_module "$inf" && echo yes || echo no)"
+	# the running boot is healthy (not for --undo: the undo is the way back from a bad default)
+	if [ "$UNDO" = 0 ]; then
+		b=$(getarg iceland.oneshot) && dstop "this boot is the one-shot '$b': change the default from a plain boot"
+		ur=${ICELAND_UNAME:-$(uname -r)}; ol=$(key "$E/$old.conf" linux)
+		[ -n "$old" ] && [ "${ol##*/}" = "vmlinuz-$ur" ] || dstop "the running kernel $ur is not the kernel of the current default '$old' (${ol:-no entry}): change the default from a plain boot of the default"
+		ss=${ICELAND_SYSSTATE:-$(systemctl is-system-running 2>/dev/null)}
+		[ "$ss" = running ] || dstop "systemctl is-system-running: ${ss:-no answer} (want running; failed: $(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' '))"
+		bs=$(env_get "$GENV" boot_success); [ -z "$bs" ] || [ "$bs" = 1 ] || dstop "grubenv boot_success=$bs (want empty or 1)"
+		echo "DEFAULT-CHECK health PASS plain boot of the default $old ($ur), system running, boot_success ${bs:-not set}"
+	fi
+	# the exact new block, built on a copy (the same grub-editenv call env_edit makes)
+	[ "$(stat -L -c %s "$GENV")" = 1024 ] && [ "$(head -n 1 "$GENV")" = "# GRUB Environment Block" ] || dstop "$GENV is not a 1024-byte GRUB environment block"
+	t=$RS/grubenv.default.$$; rm -f "$t"
+	cp "$GENV" "$t" && $EDITENV "$t" set "saved_entry=$ENT" && [ "$(stat -L -c %s "$t")" = 1024 ] && [ "$(head -n 1 "$t")" = "# GRUB Environment Block" ] \
+		|| { rm -f "$t" "$t.new"; dstop "cannot build the new block on a copy"; }
+	os=$(shaf "$GENV"); ns=$(shaf "$t")
+	lo=$($EDITENV "$GENV" list 2>/dev/null); ln=$($EDITENV "$t" list 2>/dev/null); rm -f "$t" "$t.new"
+	[ "$(echo "$lo" | grep -v '^saved_entry=')" = "$(echo "$ln" | grep -v '^saved_entry=')" ] && [ "$(echo "$ln" | grep -c '^saved_entry=')" = 1 ] \
+		&& [ "$(echo "$ln" | sed -n 's/^saved_entry=//p')" = "$ENT" ] || dstop "the new block would change more than saved_entry: nothing written"
+	others=$(echo "$lo" | grep -v '^saved_entry=' | sed 's/=.*//' | tr '\n' ' ')
+	echo "DEFAULT-WRITE file $GENV$([ -f "$R/bootfs/grub2/grubenv" ] && [ "$R/bootfs/grub2/grubenv" -ef "$GENV" ] && echo " (= /bootfs/grub2/grubenv)") (1024 bytes, rewritten in place: same inode)"
+	echo "DEFAULT-WRITE saved_entry: ${old:-<unset>} -> $ENT"
+	echo "DEFAULT-WRITE next_entry: '' (unchanged); other variables unchanged: ${others:-none}"
+	echo "DEFAULT-WRITE block sha256: $os -> $ns"
+	if [ "$DRY" = 1 ]; then
+		echo "DEFAULT-DRY $ENT (was ${old:-<unset>}) new-sha256 $ns: NOTHING written"
+		say "dry run: to write exactly this: iceland-oneshot default $([ "$UNDO" = 1 ] && echo --undo || echo "$ENT") --expect $ns"
+		exit 0
+	fi
+	[ -z "$EXPECT" ] || [ "$EXPECT" = "$ns" ] || dstop "the new block would be sha256 $ns, not the confirmed $EXPECT (grubenv changed since the dry run): nothing written"
+	ts=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$DS" && cp -p "$GENV" "$DS/grubenv-$ts.bak" && [ "$(shaf "$DS/grubenv-$ts.bak")" = "$os" ] || dstop "cannot keep the old block in $DS: nothing written"
+	echo "DEFAULT-BACKUP $DS/grubenv-$ts.bak (sha256 $os)"
+	env_edit "$GENV" set "saved_entry=$ENT" || dstop "the in-place write failed; saved_entry now '$(env_get "$GENV" saved_entry)' (was '$old'); old block in $DS/grubenv-$ts.bak"
+	[ "$(env_get "$GENV" saved_entry)" = "$ENT" ] && [ -z "$(env_get "$GENV" next_entry)" ] && [ "$(shaf "$GENV")" = "$ns" ] \
+		|| dstop "read-back mismatch: saved_entry '$(env_get "$GENV" saved_entry)', sha256 $(shaf "$GENV") (want $ns); old block in $DS/grubenv-$ts.bak"
+	if [ "$UNDO" = 1 ]; then mv -f "$DS/last" "$DS/undone-$ts"
+	else printf 'old=%s\nnew=%s\ntime=%s\nbackup=%s\noldsha=%s\nnewsha=%s\n' "$old" "$ENT" "$ts" "$DS/grubenv-$ts.bak" "$os" "$ns" > "$DS/last.tmp" && mv -f "$DS/last.tmp" "$DS/last"; fi
+	echo "$ts $([ "$UNDO" = 1 ] && echo undo || echo set) saved_entry ${old:-<unset>} -> $ENT ($os -> $ns)" >> "$DS/log"
+	log "default: saved_entry ${old:-<unset>} -> $ENT$([ "$UNDO" = 1 ] && echo ' (undo)')"
+	echo "DEFAULT-SET $ENT (was ${old:-<unset>}) sha256 $ns"
+	exit 0 ;;
+*) sed -n '3,60p' "$0"; exit 2 ;;
 esac
