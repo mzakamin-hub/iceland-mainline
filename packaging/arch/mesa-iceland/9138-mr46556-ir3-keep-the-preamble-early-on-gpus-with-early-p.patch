@@ -1,12 +1,8 @@
-OnePlus Pad 4 (Adreno 840) Mesa package: Mesa MR !46556
-Title:  ir3: keep the preamble early on GPUs with early preamble
-Author: Artem Peshkov
-URL:    https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46556
-Head:   e47af2439bbca2d365125c0553fb783b04f5fe2d (MR state opened, target main, checked 21 Nov 2026)
-Review: none (Job Noorman 20 Nov: planned "split preambles" work would subsume this MR); commit message says Generated-by: LLM
-Apply:  applies on staging/26.3 6cd33b7f68ee after the patches before it, without conflict or backport
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9138
+Source:  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46556 (open MR), head e47af2439bbca2d365125c0553fb783b04f5fe2d
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
 
-From 7ce65ab844c500825091aa7249c7059930eecc3c Mon Sep 17 00:00:00 2001
+From a84341252ca8e0daebd4e90cbab1aea66c5378cc Mon Sep 17 00:00:00 2001
 From: Artem Peshkov <slimstalker@gmail.com>
 Date: Thu, 19 Nov 2026 19:31:05 +0500
 Subject: [PATCH 1/2] nir/opt_preamble: add a can_move_instr_cb option
@@ -22,16 +18,17 @@ Add an optional callback which lets the backend keep an instruction,
 and everything depending on it, in the main shader.
 
 Generated-by: LLM
+(cherry picked from commit 4e9fb631cbd329125b0d4036826f90da709f1232)
 ---
  src/compiler/nir/nir.h              | 7 +++++++
  src/compiler/nir/nir_opt_preamble.c | 6 ++++++
  2 files changed, 13 insertions(+)
 
 diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
-index 577fa993165..0e678037d42 100644
+index f0394a8a539..7e4f9cc47dc 100644
 --- a/src/compiler/nir/nir.h
 +++ b/src/compiler/nir/nir.h
-@@ -7421,6 +7421,13 @@ typedef struct nir_opt_preamble_options {
+@@ -7517,6 +7517,13 @@ typedef struct nir_opt_preamble_options {
      */
     nir_instr_filter_cb avoid_instr_cb;
  
@@ -46,10 +43,10 @@ index 577fa993165..0e678037d42 100644
  } nir_opt_preamble_options;
  
 diff --git a/src/compiler/nir/nir_opt_preamble.c b/src/compiler/nir/nir_opt_preamble.c
-index 86bc0498fd1..e09abe252c0 100644
+index 3f9829008a3..5a12f180fe0 100644
 --- a/src/compiler/nir/nir_opt_preamble.c
 +++ b/src/compiler/nir/nir_opt_preamble.c
-@@ -269,6 +269,12 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
+@@ -274,6 +274,12 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
     if (ctx->nonuniform_cf_nesting > 0 && !instr_can_speculate(instr))
        return false;
  
@@ -62,8 +59,11 @@ index 86bc0498fd1..e09abe252c0 100644
     switch (instr->type) {
     case nir_instr_type_tex: {
        nir_tex_instr *tex = nir_instr_as_tex(instr);
+-- 
+2.43.0
 
-From 1be81b2c47760beda41af3e4356468dbbac1d432 Mon Sep 17 00:00:00 2001
+
+From 768f51baa8bf56ea57e3e9b53b4496caa5d87286 Mon Sep 17 00:00:00 2001
 From: Artem Peshkov <slimstalker@gmail.com>
 Date: Thu, 19 Nov 2026 19:31:05 +0300
 Subject: [PATCH 2/2] ir3: keep the preamble early on GPUs with early preamble
@@ -98,12 +98,13 @@ With the EARLYPREAMBLE bit forced off on the same build the frame is
 29.00 ms, so the gain comes from the early preamble itself.
 
 Generated-by: LLM
+(cherry picked from commit e47af2439bbca2d365125c0553fb783b04f5fe2d)
 ---
  src/freedreno/ir3/ir3_nir_opt_preamble.c | 117 +++++++++++++++++++++++
  1 file changed, 117 insertions(+)
 
 diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
-index 53bce135de5..5cc3330709e 100644
+index 8e356db3476..6921873b76d 100644
 --- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
 +++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
 @@ -278,6 +278,64 @@ avoid_instr(const nir_instr *instr, const void *data)
@@ -179,7 +180,7 @@ index 53bce135de5..5cc3330709e 100644
        .rewrite_cost_cb = rewrite_cost,
        .cb_data = v,
     };
-@@ -717,6 +776,42 @@ should_prefetch_descriptor(nir_def *desc)
+@@ -723,6 +782,42 @@ should_prefetch_descriptor(nir_def *desc)
     return desc != NULL && ir3_bindless_resource(nir_src_for_ssa(desc));
  }
  
@@ -222,9 +223,9 @@ index 53bce135de5..5cc3330709e 100644
  /* Prefetch descriptors in the preamble. This is an optimization introduced on
   * a7xx, mainly useful when the preamble is an early preamble, and replaces the
   * use of CP_LOAD_STATE on a6xx to prefetch descriptors in HLSQ.
-@@ -736,6 +831,14 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
-    bool progress = false;
-    struct prefetch_state state = {};
+@@ -756,6 +851,14 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+       .max_prefetches = max_prefetches,
+    };
  
 +   /* See below: on GPUs with early preamble, don't let a prefetch be the
 +    * reason the preamble can't be early.
@@ -237,7 +238,7 @@ index 53bce135de5..5cc3330709e 100644
     nir_def **preamble_defs =
        calloc(const_state->allocs.consts[IR3_CONST_ALLOC_PREAMBLE].size_vec4 * 4,
               sizeof(nir_def *));
-@@ -781,10 +884,24 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+@@ -801,10 +904,24 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
               !ir3_def_is_rematerializable_for_preamble(descs[1], preamble_defs))
              continue;
  
@@ -262,3 +263,6 @@ index 53bce135de5..5cc3330709e 100644
           /* If the preamble hasn't been created then this descriptor isn't a
            * duplicate and we will definitely insert an instruction, so create
            * the preamble if it hasn't already been created.
+-- 
+2.43.0
+

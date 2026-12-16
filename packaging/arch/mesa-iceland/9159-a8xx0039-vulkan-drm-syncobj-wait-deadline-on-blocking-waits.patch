@@ -1,0 +1,58 @@
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9159
+Source:  https://github.com/joonhoekim/mesa-a8xx patches/0039-vulkan-drm_syncobj-ask-for-a-wait-deadline-on-blocki.patch at commit 12821ca8b24ce73929d1df7d1c84206568437843 (base mesa main f490b6723c60)
+Review:  not sent to Mesa upstream (no MR); taken by the project's decision (see wf/mesa3/BUILD-REPORT.md)
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From d31d518bd15122e16fab32400223edee647ed27c Mon Sep 17 00:00:00 2001
+From: Joonhoe Kim <26rote@gmail.com>
+Date: Tue, 6 Oct 2026 14:29:01 +0900
+Subject: [PATCH] vulkan/drm_syncobj: ask for a wait deadline on blocking waits
+
+Nothing in Mesa asks for a deadline on syncobj waits, so work the CPU
+waits on in short bursts stays at the lowest GPU clock under
+simple_ondemand.
+
+Add vk_device::syncobj_wait_deadline. On devices that set it, waits that
+can block (not polls, not VK_SYNC_WAIT_PENDING) carry
+DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE.
+
+Assisted-by: LLM
+Signed-off-by: Joonhoe Kim <26rote@gmail.com>
+---
+ src/vulkan/runtime/vk_device.h      | 5 +++++
+ src/vulkan/runtime/vk_drm_syncobj.c | 3 +++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/vulkan/runtime/vk_device.h b/src/vulkan/runtime/vk_device.h
+index 520da965c6c..57f1fbb48a0 100644
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -321,6 +321,11 @@ struct vk_device {
+    /* For VK_KHR_pipeline_binary */
+    bool disable_internal_cache;
+ 
++   /** Ask the kernel to raise the GPU clock for blocking DRM syncobj waits
++    * (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE).
++    */
++   bool syncobj_wait_deadline;
++
+    /* Link-time optimization disable */
+    bool disable_lto;
+ 
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 57de98eaffb..96abc0052d7 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -324,6 +324,9 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
+    uint32_t syncobj_wait_flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+    if (!(wait_flags & VK_SYNC_WAIT_ANY))
+       syncobj_wait_flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
++   if (device->syncobj_wait_deadline && abs_timeout_ns > os_time_get_nano() &&
++       !(wait_flags & VK_SYNC_WAIT_PENDING))
++      syncobj_wait_flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
+ 
+    int err;
+    if (wait_count == 0) {
+-- 
+2.43.0
+

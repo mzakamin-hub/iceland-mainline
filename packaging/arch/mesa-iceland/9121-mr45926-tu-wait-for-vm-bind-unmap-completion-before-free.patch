@@ -1,4 +1,8 @@
-From 8b56979d22bab48085dfd22e83063d0bb7465424 Mon Sep 17 00:00:00 2001
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9121
+Source:  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45926 (open MR), head cd8b432ee4c8f4c6c60729d33de1938e04d9579e
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From b0756584dea8d3b3b63d0d4fb2cb04c802b04507 Mon Sep 17 00:00:00 2001
 From: Valentine Burley <valentine.burley@collabora.com>
 Date: Wed, 4 Nov 2026 14:32:01 +0100
 Subject: [PATCH] tu: Wait for VM_BIND unmap completion before freeing
@@ -17,12 +21,13 @@ Fixes: 4efbfa1441e2 ("tu/drm: Enable VM_BIND")
 Closes: https://gitlab.freedesktop.org/drm/msm/-/work_items/103
 Assisted-by: LLM
 Signed-off-by: Valentine Burley <valentine.burley@collabora.com>
+(cherry picked from commit cd8b432ee4c8f4c6c60729d33de1938e04d9579e)
 ---
  src/freedreno/vulkan/tu_knl_drm_msm.cc | 19 +++++++++++++------
  1 file changed, 13 insertions(+), 6 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-index 2f4bcf12af9..d421851d86e 100644
+index 83af77fce29..c6076dcee4c 100644
 --- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
 +++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
 @@ -431,7 +431,7 @@ msm_get_iova(struct tu_device *dev,
@@ -93,3 +98,6 @@ index 2f4bcf12af9..d421851d86e 100644
     }
  
     /* For has_set_iova, if a lazy BO was mapped into this sparse VMA
+-- 
+2.43.0
+

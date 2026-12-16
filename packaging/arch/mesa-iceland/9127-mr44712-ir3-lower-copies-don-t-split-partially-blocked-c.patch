@@ -1,9 +1,14 @@
-From 9b34cdd182ee7151bf7896022fc3212db871c5ca Mon Sep 17 00:00:00 2001
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9127
+Source:  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44712 (open MR), head 142b3816a853193e1a7d8f0d9dc1bc415ada3cc9
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From 56862cd7e12cfd4b8868648f9017eea52a2090c3 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Thu, 22 Oct 2026 09:54:09 +0200
 Subject: [PATCH 1/5] ir3/lower_copies: add mark_done helper
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit bb92bcbb9149aaa8de9189b746ccd975df50f275)
 ---
  src/freedreno/ir3/ir3_lower_parallelcopy.c | 19 +++++++++++++------
  1 file changed, 13 insertions(+), 6 deletions(-)
@@ -47,8 +52,11 @@ index 60e062ae52a..9a39525ba8c 100644
           }
        }
  
+-- 
+2.43.0
 
-From c3e0396f6c1d44684756cd8628700e4c36db3bab Mon Sep 17 00:00:00 2001
+
+From f70b83d8231c0ba10e9643e7a142224a8595968b Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Thu, 22 Oct 2026 09:54:09 +0200
 Subject: [PATCH 2/5] ir3/lower_copies: make physreg_dst a bool array
@@ -60,6 +68,7 @@ be valid anymore making them a potential footgun. Just make the array
 store bool.
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit ffc0af6ef8d0e61a76e63942dcf22df683e60990)
 ---
  src/freedreno/ir3/ir3_lower_parallelcopy.c | 8 ++++----
  1 file changed, 4 insertions(+), 4 deletions(-)
@@ -97,8 +106,11 @@ index 9a39525ba8c..974715b9e83 100644
        }
     }
  
+-- 
+2.43.0
 
-From c57c4f391c9f3a85dcefbe8633ed87b960066651 Mon Sep 17 00:00:00 2001
+
+From 17c708573d3cd787eaa69864e6c4b9127dc83d46 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Thu, 22 Oct 2026 09:54:09 +0200
 Subject: [PATCH 3/5] ir3/lower_copies: filter-out self copies earlier
@@ -107,6 +119,7 @@ This already happens when resolving cycles so isn't strictly necessary.
 However, there's no point wasting earlier CPU cycles on them.
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit 8a5932e29eb8b407e5d9593a9f258c3dd2c3fb55)
 ---
  src/freedreno/ir3/ir3_lower_parallelcopy.c | 7 +++++++
  1 file changed, 7 insertions(+)
@@ -129,14 +142,18 @@ index 974715b9e83..90df95873ad 100644
        for (unsigned j = 0; j < copy_entry_size(entry); j++) {
           if (!entry->src.flags)
              ctx->physreg_use_count[entry->src.reg + j]++;
+-- 
+2.43.0
 
-From a7b29c8f3d7ca5e4bbba9af2ffb833c4c03f32dc Mon Sep 17 00:00:00 2001
+
+From f19dedb81432c541f094a71045fc09cb35376fb5 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Thu, 22 Oct 2026 09:54:09 +0200
 Subject: [PATCH 4/5] ir3/lower_copies: move acyclic copy resolution to a
  helper
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit e39df05024e232b58e65692b6bf4339ecba7e0f2)
 ---
  src/freedreno/ir3/ir3_lower_parallelcopy.c | 73 ++++++++++++----------
  1 file changed, 40 insertions(+), 33 deletions(-)
@@ -238,8 +255,11 @@ index 90df95873ad..10f61aa2385 100644
  
     /* Step 3: resolve cycles through swapping.
      *
+-- 
+2.43.0
 
-From f7ffaf00e67598baac2c4f2d476d2e27dcdd7cb3 Mon Sep 17 00:00:00 2001
+
+From b1c9a24c34dc97dfe98cecab61ff9eccab9a1205 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Thu, 22 Oct 2026 09:54:09 +0200
 Subject: [PATCH 5/5] ir3/lower_copies: don't split partially blocked copies
@@ -278,6 +298,7 @@ closed/turnip_fossils/control_no_msaa/a8122f77b0fa7a4d/fs/0     338        321  
 closed/turnip_fossils/control_msaa4x/a8122f77b0fa7a4d/fs/0      338        321        -17        -5.03%
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit 142b3816a853193e1a7d8f0d9dc1bc415ada3cc9)
 ---
  src/freedreno/ir3/ir3_lower_parallelcopy.c | 215 ++++++++++++++++-----
  1 file changed, 168 insertions(+), 47 deletions(-)
@@ -558,3 +579,6 @@ index 10f61aa2385..5291151e018 100644
     }
  }
  
+-- 
+2.43.0
+

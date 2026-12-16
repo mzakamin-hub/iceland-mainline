@@ -1,0 +1,34 @@
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9160
+Source:  https://github.com/joonhoekim/mesa-a8xx patches/0040-tu-ask-for-a-syncobj-wait-deadline-with-the-msm-back.patch at commit 12821ca8b24ce73929d1df7d1c84206568437843 (base mesa main f490b6723c60)
+Review:  not sent to Mesa upstream (no MR); taken by the project's decision (see wf/mesa3/BUILD-REPORT.md)
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From a0032353c2977b8b75e42bee3f00ce2c78197527 Mon Sep 17 00:00:00 2001
+From: Joonhoe Kim <26rote@gmail.com>
+Date: Tue, 6 Oct 2026 14:29:01 +0900
+Subject: [PATCH] tu: ask for a syncobj wait deadline with the msm backend
+
+Set vk_device::syncobj_wait_deadline with the msm backend, so that the
+kernel raises the GPU clock while an application blocks on a fence.
+
+Assisted-by: LLM
+Signed-off-by: Joonhoe Kim <26rote@gmail.com>
+---
+ src/freedreno/vulkan/tu_knl_drm_msm.cc | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index ccb197605f6..33bb549ffe2 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -107,6 +107,7 @@ msm_device_init(struct tu_device *dev)
+    }
+ 
+    dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++   dev->vk.syncobj_wait_deadline = true;
+    dev->fd = fd;
+ 
+    return VK_SUCCESS;
+-- 
+2.43.0
+

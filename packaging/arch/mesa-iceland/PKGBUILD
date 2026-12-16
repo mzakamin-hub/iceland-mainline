@@ -1,9 +1,30 @@
-# mesa-iceland: Mesa for the OnePlus Pad 4 (Adreno 840) = the tree of our Fedora build
+# mesa-iceland: Mesa for the OnePlus Pad 4 (Adreno 840)
+#  - 27.0.0_devel.git20261215.471d3d2-1 (15 Dec 2026): source moved to mesa main
+#    471d3d2ec61e62e79a3a5b92f7ddbaabb673eb65 (15 Dec 2026, `git archive`, 116 commits past the -5 base, 599 past the -4 base).
+#    Same 16 patches as -5 (9121 9127-9130 9138 9141 9142 9156-9160 9168-9170), unchanged, all apply (offsets only).
+#    pkgver carries the new git date, so pkgrel restarts at 1; the release string stays unique as iceland1.6 (_icerel).
+#  - pkgrel 5 (14 Dec 2026): source moved to mesa main f8c9e3d52782c4ccf0607bec83849271c8e9a5ee (14 Dec 2026,
+#    `git archive`, 483 commits past the -4 base). Dropped as merged upstream: 9155 (c3e169f), 9161-9167 (ae269c1, 4a8bf17,
+#    b6d490e, e893319, 37af98a, 7578f49, d1ceff6); the base also brings MR !47276's find_lsb fix (ed2c40e + b2b2bfc) and
+#    MR !46946 (fb-fetch GMEM sync, 313d972, already in the -4 base). Kept unchanged: 9121 9127-9130 9138 9141 9142
+#    9156-9160 (incl. the wait-boost / syncobj deadline / autotune fence bits that go with the vendor GMU + preemption).
+#    New: 9168 (MR !46619 head e32b2dd, open), 9169 (SunUEFI 2a79fdc: EOPNOTSUPP = empty display list, downstream),
+#    9170 (SunUEFI d55321b: renderonly scanout height align 4 on a6xx+, downstream).
+#  - pkgrel 4 (13 Dec 2026): -3 (main 0242c59e + 14 patches) plus 7 upstream main commits as 9161-9167:
+#    M1 = 9161-9163 (!47215 A840 occupancy / WG wave limits + FS dual wave pair, !47332 fix), M2 = 9164-9166 (!47203 ir3 (ei) / last-baryf),
+#    9167 (!47276 icsel_eqz in lower_bit_size). Same base tarball and sources as -3.
+#  - pkgrel 3 (8 Dec 2026): source moved to mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (27.0.0-devel, 8 Dec 2026, `git archive`);
+#    the patches upstreamed since are dropped, 9121 9127-9130 9138 9141 9142 kept (regenerated on main), 9131 9132
+#    9140 dropped (closed upstream: fixed / kernel fix / superseded), new 9155 (!47011), 9156 (autotune fence) and
+#    9157-9160 (wait-boost + syncobj wait deadlines) from joonhoekim/mesa-a8xx.
+#    The lines below describe pkgrel 1-2 (staging/26.3 6cd33b7) and are kept as history.
+# pkgrel 1-2 = the tree of our Fedora build
 # 26.3.1^git20261120.6cd33b7-1.fc45.iceland1:
 #  - source: mesa-26.3.1-git20261120.6cd33b7.tar.xz = `git archive` of mesa staging/26.3 commit
-#    6cd33b7f68ee04c5270215591b2d29535af291bd (tree 51fe67c7...), the same file as in the Fedora SRPM; makepkg does no
-#    network fetch for it (SOURCES-NOT-STAGED.txt has its size and sha256);
-#  - patches 9101-9142 (this directory) (A840 turnip / ir3 / freedreno MRs + armada 0016 / 0017), applied in the
+#    6cd33b7f68ee04c5270215591b2d29535af291bd (tree 51fe67c7...), the same file as in the Fedora SRPM; no network fetch;
+#  - pkgrel 2 (q92l, 30 Nov 2026): 9122 refreshed to MR !45904 head 9eb4bc78 (26.3 backport, same tree in effect),
+#    9143-9154 (12 upstream turnip / ir3 / freedreno fixes from main) appended after 9142;
+#  - patches 9101-9142 of packaging/mesa (A840 turnip / ir3 / freedreno MRs + armada 0016 / 0017), applied in the
 #    spec's order; venus-protocol v1.1.3 unpacked into subprojects (as the spec's %prep);
 #  - meson options from the Fedora spec where they apply (platforms x11,wayland; freedreno-kmds msm,virtio;
 #    gallium-va; gles1 / gles2; gbm; glx=dri; egl; glvnd; shared LLVM; valgrind; libunwind; lmsensors; spirv-tools;
@@ -24,12 +45,13 @@ pkgname=(
   vulkan-virtio-iceland
 )
 [[ $_rusticl == true ]] && pkgname+=(opencl-mesa-iceland)
-_commit=6cd33b7f68ee04c5270215591b2d29535af291bd
-_ver=26.3.1-git20261120.6cd33b7
-pkgver=26.3.1.git20261120.6cd33b7
+_commit=471d3d2ec61e62e79a3a5b92f7ddbaabb673eb65
+_ver=27.0.0-devel-git20261215.471d3d2
+pkgver=27.0.0_devel.git20261215.471d3d2
 pkgrel=1
+_icerel=6   # release-string counter (VERSION 27.0.0-devel-iceland1.6), independent of pkgrel
 _epoch=1   # Arch's mesa epoch, used in the provides so versioned dependencies like mesa>=1:... resolve
-pkgdesc="Open-source OpenGL / Vulkan drivers, OnePlus Pad 4 (Adreno 840) build of mesa 26.3.1 staging 6cd33b7 + A840 patches"
+pkgdesc="Open-source OpenGL / Vulkan drivers, OnePlus Pad 4 (Adreno 840) build of mesa main 471d3d2 (27.0.0-devel) + A840 patches"
 url="https://www.mesa3d.org/"
 arch=(aarch64)
 license=("MIT AND BSD-3-Clause AND SGI-B-2.0")
@@ -94,93 +116,56 @@ source=(
   "mesa-$_ver.tar.xz"
   Mesa-MLAA-License-Clarification-Email.txt
   venus-protocol-v1.1.3.tar.gz
-  9101-mr45525-26-3-backport-tu-a8xx-split-large-indirect-draws.patch
-  9102-mr45369-tu-drop-reference-taken-with-get-vis-stream-patc.patch
-  9103-mr45366-tu-add-back-float16-3d-path-for-multisampled-cop.patch
-  9104-mr45416-tu-freedreno-modify-hull-shader-programming.patch
-  9105-mr45342-tu-mark-signed-4x8-integer-dot-products-as-accel.patch
-  9106-mr45554-freedreno-record-the-batch-s-write-when-a-query.patch
-  9107-mr45506-tu-have-gl-behavior-for-primitive-generated-quer.patch
-  9108-mr45464-ir3-better-copy-prop-for-source-modifiers.patch
-  9109-mr45517-ir3-ra-fix-double-only-register-limit-unit.patch
-  9110-mr45559-vulkan-sort-per-binding-pnext-data-in-vk-create.patch
-  9111-mr45601-tu-ir3-fix-a702-regressions.patch
-  9112-mr43899-turnip-drop-ccu-depth-invalidation-on-occlusion.patch
-  9113-mr45882-freedreno-take-only-in-fence-as-a-hint-for-expli.patch
-  9114-mr45918-tu-lrz-fix-partial-lrz-fast-clear-on-a8xx.patch
-  9115-mr45981-freedreno-ir3-lower-fp32-to-fp16-for-subnormals.patch
-  9116-mr46027-ir3-only-fold-fsat-to-sat-on-cat2-3-float-instru.patch
-  9117-mr45243-tu-inline-uniform-block-fixes.patch
-  9118-mr44365-nir-ir3-fix-32-bit-udiv-when-rcp-rounds-up.patch
-  9119-mr45937-tu-wfi-before-reading-registers-that-were-just-w.patch
-  9120-mr45985-tu-carry-flush-bits-for-suspended-s-r-chains-bet.patch
   9121-mr45926-tu-wait-for-vm-bind-unmap-completion-before-free.patch
-  9122-mr45904-turnip-preserve-sample-counts-across-gmem-preemp.patch
-  9123-mr45928-ir3-keep-separate-dominance-stacks-in-merge-sets.patch
-  9124-mr46023-ir3-fix-is-ss-sy-producer-and-use-in-legalize.patch
-  9125-mr45958-freedreno-ir3-set-api-wavesize-double-only-for-g.patch
   9127-mr44712-ir3-lower-copies-don-t-split-partially-blocked-c.patch
   9128-mr37924-ir3-add-opt-absneg-pass.patch
   9129-mr43714-tu-don-t-flush-for-sysmem-resolves-if-there-are.patch
   9130-mr43272-tu-synchronize-access-between-no-rast-order-and.patch
-  9131-mr46456-tu-a8xx-reset-lrz-control-after-flush.patch
-  9132-mr46139-tu-a8xx-use-subpass-fence-before-reading-resolve.patch
-  9133-mr46146-turnip-emit-gpu-patched-vis-stream-packets-into.patch
-  9134-mr46147-turnip-fix-the-fdm-aspect-guard-and-bound-the-fd.patch
-  9135-mr46194-tu-update-input-attachment-idx-when-msrtss-inter.patch
-  9136-mr46592-tu-mark-dynamic-descriptor-sizes-of-empty-shader.patch
-  9137-mr46182-ir3-array-to-ssa-don-t-resolve-readers-to-delete.patch
   9138-mr46556-ir3-keep-the-preamble-early-on-gpus-with-early-p.patch
-  9139-mr46398-ir3-sched-allow-a0-x-a1-x-writes-to-be-scheduled.patch
-  9140-mr46589-freedreno-a8xx-use-the-a8xx-compute-workgroup-ti.patch
   9141-armada0016-freedreno-a8xx-wait-for-zpass-done-sample-count.patch
   9142-armada0017-freedreno-a8xx-emit-an-rb-done-ts-event-after-ea.patch
+  9156-a8xx0003-freedreno-a6xx-write-the-autotune-fence-on-a7xx.patch
+  9157-a8xx0037-freedreno-drm-wait-boost-when-waiting-on-a-fence.patch
+  9158-a8xx0038-util-sync-provider-pass-a-wait-deadline-to-kernel.patch
+  9159-a8xx0039-vulkan-drm-syncobj-wait-deadline-on-blocking-waits.patch
+  9160-a8xx0040-tu-syncobj-wait-deadline-with-the-msm-backend.patch
+  9168-mr46619-wsi-display-return-vk-error-unknown-on-drm-resource-query.patch
+  9169-sunuefi-wsi-display-empty-display-list-on-render-only-nodes.patch
+  9170-sunuefi-freedreno-align-renderonly-scanout-height.patch
+  syn-2.0.87.tar.gz
+  proc-macro2-1.0.86.tar.gz
+  quote-1.0.35.tar.gz
+  unicode-ident-1.0.12.tar.gz
 )
-noextract=(venus-protocol-v1.1.3.tar.gz)
-sha256sums=('6a98503efacc0e15e85e6e0af4e1049efeb7f03cd56dc66c8a750c97a5e35c23'
+# mesa main needs the syn proc-macro crate (+ proc-macro2, quote, unicode-ident) for src/util/rust (rusticl): the
+# crate files of subprojects/*.wrap (static.crates.io, hashes = the wraps' source_hash) are local sources and go into
+# subprojects/packagecache, so meson uses them without a download (arch-meson runs with --wrap-mode=nodownload).
+# Build-time only (proc macro), nothing of them is shipped.
+_crates=(syn-2.0.87.tar.gz proc-macro2-1.0.86.tar.gz quote-1.0.35.tar.gz unicode-ident-1.0.12.tar.gz)
+noextract=(venus-protocol-v1.1.3.tar.gz "${_crates[@]}")
+sha256sums=('c3c91bf418d9106ed5966a06a4f5ba825589f37d7e0a7f91488ec90cad138e8b'
             '68e7be52203a4457ea97d9c4744661a07fc3d78edb44a86b43349fb66f09147a'
             'c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445'
-            '48daccbae7c064c88ab5077ad5c547afbe2c9cffd7b17365b98daac2a17eea57'
-            '55396c3f52e1041ff87c624c01850a3fc32692205b6d25d7fe367b7e056121ec'
-            '90e504c5e51c24910ad73d3c3fdf24aa67872fba95d59a2c5a73149425bb57b9'
-            '8903ef7eb6a853656b329569d9ae84f73e7874c67c0692b0dd678a93dfd748b3'
-            '929d15abde06c36d5371eb565c1092e52995f51b1e895174681b15b24a24c299'
-            '2887b33298c97fbeae7f583a4427743a6843c028383f09786f69935921d81299'
-            '88c76111c4ddbe93de37d9195f7513104bcd7b5b7f03272e1ca0ebacf71c5eb6'
-            'bad24e52d44f06b74e8f3b25721f6bc61bc776ac86c85a9ad44ca7ff79c9d0e3'
-            'bf929df23770df4d51cfd35057461b670763a3b825acceb22f5514a53c8f7df0'
-            'a1ab99241ae4cf6d4d9619fc4ca80bf4890f5f7cbe2f4bc272fa20fd1c405976'
-            'b44b47a1de77022fd576b2d2a5706f7370ea2fa20017b3cd1ce321b47399820f'
-            '0ce9f78ba97b13d69d127098bc1bc28526a1736e3f15be11c4280e28ecc6cfde'
-            'b81ffe0360d42d1cebbb0968d2a919eb36d76464a2f4879dc0a5b8ad60a32350'
-            '74a4828ecb038a05bcfc60d8a0d94a2d8fa153e42af99f557b9116b6caecbf4e'
-            '6b9a14e3afd4c08a647fdafbce7e2180c1c4982a5cc56c4945ea8974544ce399'
-            'c1356d422898ce33244b9844706f6adbdc44107d9904342375957b6c97c9951f'
-            '9577b06309c7f1097fcd767a0f7297771a5aa3cf05b8b17614e49d1225596591'
-            'aa66c0eebdcf7dee81068d2badb38479cab9762f74fa397e26fa6fd069006bf5'
-            'e0c1f706c5ac4f2475277f5d2fb92815a5ba3c01e9843929707d2cd5bd9c593c'
-            '0d081c04fb7edea69fc4c9766515dabf0acb6b6976666b27af8780f248f654e0'
-            'c6f1fcfbf447035e80f2bac5384c13ad4b025ab3b6cf993128f70a92f7f45f32'
-            'c4e10ae54a14f8d5b30a3fca9ec7a40cee833f3bc84f6786d9a234e68ebc98da'
-            '84274a8412a5342b6cf097dc09319dd6befe7c3d1c2c5cbd71efa570914f1bdf'
-            'c5fdf1940bf44d243ec456b751b0809c47c9b85ae60fa3470ef82ebf84eed7a2'
-            'c41af3a704ba31af77da77b6f1b8b4b1920b9aa93b16edbadbc3a96a828930b9'
-            'e31683d8ee9ab12e25045ccfdefbb64473ad793ce8811cdfeca985897d7a6c02'
-            'cf32d58138b5f61f0e1d2e4cfd05a7bb11887a231b50cc9d5b7f9f8a4582c2a9'
-            'cbc8014f8bb6e3cf6e8dca59520d3677b2af3222f2e04ceb9c662eb97829320f'
-            'f1a2371b892da293e06c157ea58a5f7ba6537ee98fd4b7cf398265ae90cd9f2a'
-            'e55753650eb4f35c9da504f308c9cc1a67bd7732b77ca57a561e7001c2f3bf62'
-            'd82b0df3eacbfd4bd096a823372715b4d7fd25cd4a345d29f8fd3300c75844ec'
-            'eee76f974e9911810183b0df6ae30edca5fdcae6b1ddce8d0f03ba23adba2a50'
-            '5d57afeca325aade7e68dba034c27935ecb9f625438f651a6199be02d287cfe0'
-            '2f1a8224661b1ed17b3c29b6ad541bd751cc5a021c189bc5635343c5d68be220'
-            '57d6e457e9f0bdbfe52b4208021cb152dfef407528facd098ee9909909ec9715'
-            'b32090936ceb919eaf79978406d7a12c4b9664e1f4b7fc89a1b61bab5e87709c'
-            '98436716bcd4968994b1b6457c01a75ff40ba7b9b3403c24014d6c342a57b567'
-            'bd1329e38838429b141931d2c3192b461ef2d983c031499ac49acecc2979b3ef'
-            'c50811f84e742720543747279679c2c5b365ec69bc2bc5935cd8fb42675a36c4'
-            '3ea20966a60cf26b648bdccb7a1f3feacd218a8f74580ca8607e668094881c34'
-            '2511e0bb3f7ad800668c43d8b24215c783f8fb0f1c32900b239c5f723fca42ed')
+            '868fbe6e4df6052ac2245b83f37ab56d3b03ab9a4f89228d9838e1e9002e4f16'
+            'f4397e86fdea2cef1835738c83e5e1da0b8136b1c54e1a67e6381157e972fc49'
+            '10c4bdf8a1b844e0d6c1a4fccdf6b170dd447ee9675e3c7917162e793a27871a'
+            'e297303b92aa354b369f516b31187eb78407a6760c6c5c42b32f97fcd27f9ece'
+            '29c35545d7f31bf6988119cf121b8b6f064fb7b08d7253143a09972324628467'
+            'e1367374ba8b40627f00b6a031f564131c8df0a4f17625244c5507749bd8e16e'
+            '082dad1f67d7a080f9f60ec5d767dd049a4fa105e395d7e50527826aff47192a'
+            'c0b25465fa2310e88550c7f3ada8a6513c2056cd89dd3668c79ef5db3efb1848'
+            '0e0563e328bd79898460d38450c450101331fa1829796670a8f1f56aa605f677'
+            '466e542b1e6a3a2699b179d588138ee3a7b99fb0b33cafb68dcc542a107914fb'
+            'c5265e723ac235545ee7e10ee84cbb57a8a322d7a7b45ea1a986f40f0ac692f0'
+            'eacf9202adcb37585fa0a1b36498ef0f40b8fa577cbb9132b4ff09af41951029'
+            '6dc69886aa8f391074ef80c71ca085ed53b7861cd12908e9b4c3301b6a89f8d7'
+            '8a4e4a49b1577b5e527de36b280661b61fe5141034e2fe321c8a24e57fe797ea'
+            '9cf0ae3bac8c2d5bee522e156cc7b0a1d0e3a740f1eaada7fd13396e0724d54f'
+            'bce1058d8d05a5813dc42ae2d848824f0e38e3bd8689d3ba16ada731dd4e63d7'
+            '25aa4ce346d03a6dcd68dd8b4010bcb74e54e62c90c573f394c46eae99aba32d'
+            '5e719e8df665df0d1c8fbfd238015744736151d4445ec0836b8e628aae103b77'
+            '291ec9ab5efd934aaf503a6466c5d5251535d108ee747472c3977cc5acc868ef'
+            '3354b9ac3fae1ff6755cb6db53683adb661634f67557942dea4facebec0fee4b')
 
 # shared with scripts/blk-mesa-cfgtest-in.sh (configure-only trial)
 _meson_options=(
@@ -226,9 +211,12 @@ prepare() {
   # venus-protocol for the virtio Vulkan driver (git archive does not bundle it; no wrap download)
   mkdir -p subprojects/venus-protocol-1.1.3
   tar -xzf ../venus-protocol-v1.1.3.tar.gz -C subprojects/venus-protocol-1.1.3 --strip-components=1
+  # rust crates for src/util/rust (see _crates): meson takes them from the package cache, no download
+  mkdir -p subprojects/packagecache
+  for p in "${_crates[@]}"; do cp -L "../$p" subprojects/packagecache/; done
   # release string carries the package release (Chromium GPU cache invalidation, as Arch)
-  [ "$(cat VERSION)" = 26.3.1 ]
-  echo "26.3.1-iceland$_epoch.$pkgrel" > VERSION
+  [ "$(cat VERSION)" = 27.0.0-devel ]
+  echo "27.0.0-devel-iceland$_epoch.$_icerel" > VERSION
 }
 
 build() {

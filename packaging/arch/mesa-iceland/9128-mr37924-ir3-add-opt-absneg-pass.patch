@@ -1,4 +1,10 @@
-From 3aa3b2e54b077a87065aae1e116a62c8e3906e6b Mon Sep 17 00:00:00 2001
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9128
+Source:  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/37924 (open MR), head c043914a3b3bf1337331dbac063a888f07d0dc25
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+Adapted: one line, is_sat_compatible() -> sat_is_fsat(): main renamed the helper in !46027 (05ff917628f,
+         6 Nov 2026); the MR head still calls the old name (build error, try 3). Same adaptation as the -2 file.
+
+From 41de341a821e2a2bbee0d5c8b0fc5d4f7cb7b62b Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Wed, 23 Sep 2026 10:21:48 +0200
 Subject: [PATCH 1/2] ir3: add float controls to instructions
@@ -13,6 +19,7 @@ Also add a helper to check if the current float controls is signed zero
 preserve.
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit 7f646e0ec2421429936a30e411263a4f3011d46f)
 ---
  src/freedreno/ir3/ir3.c              |  1 +
  src/freedreno/ir3/ir3.h              | 15 +++++++++++++++
@@ -20,7 +27,7 @@ Signed-off-by: Job Noorman <jnoorman@igalia.com>
  3 files changed, 18 insertions(+)
 
 diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
-index 4446b3acc85..c1623a17ed4 100644
+index 3c8e218a9e4..b2fd640afec 100644
 --- a/src/freedreno/ir3/ir3.c
 +++ b/src/freedreno/ir3/ir3.c
 @@ -973,6 +973,7 @@ ir3_build_instr(struct ir3_builder *builder, opc_t opc, int ndst, int nsrc)
@@ -32,7 +39,7 @@ index 4446b3acc85..c1623a17ed4 100644
  }
  
 diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
-index 0627ecd8ef0..401351d6839 100644
+index e4f22b9057f..5da13d8d823 100644
 --- a/src/freedreno/ir3/ir3.h
 +++ b/src/freedreno/ir3/ir3.h
 @@ -9,6 +9,7 @@
@@ -43,7 +50,7 @@ index 0627ecd8ef0..401351d6839 100644
  #include "compiler/shader_enums.h"
  
  #include "util/bitscan.h"
-@@ -548,6 +549,11 @@ struct ir3_instruction {
+@@ -553,6 +554,11 @@ struct ir3_instruction {
        } raw;
     };
  
@@ -55,7 +62,7 @@ index 0627ecd8ef0..401351d6839 100644
     /* For assigning jump offsets, we need instruction's position: */
     uint32_t ip;
  
-@@ -808,6 +814,9 @@ struct ir3_cursor {
+@@ -813,6 +819,9 @@ struct ir3_cursor {
  
  struct ir3_builder {
     struct ir3_cursor cursor;
@@ -65,7 +72,7 @@ index 0627ecd8ef0..401351d6839 100644
  };
  
  #define MASK(n) ((1 << (n)) - 1)
-@@ -1530,6 +1539,12 @@ is_input(struct ir3_instruction *instr)
+@@ -1535,6 +1544,12 @@ is_input(struct ir3_instruction *instr)
     }
  }
  
@@ -79,7 +86,7 @@ index 0627ecd8ef0..401351d6839 100644
  is_bool(struct ir3_instruction *instr)
  {
 diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
-index 20268c6d5e2..c4a1cadfa60 100644
+index c07f0f700cd..017c53bd2ab 100644
 --- a/src/freedreno/ir3/ir3_compiler_nir.c
 +++ b/src/freedreno/ir3/ir3_compiler_nir.c
 @@ -573,6 +573,7 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
@@ -90,7 +97,7 @@ index 20268c6d5e2..c4a1cadfa60 100644
     unsigned dst_sz;
     unsigned dst_bitsize = ir3_bitsize(ctx, alu->def.bit_size);
     type_t dst_type = type_uint_size(dst_bitsize);
-@@ -4522,6 +4523,7 @@ emit_block(struct ir3_context *ctx, nir_block *nblock)
+@@ -4519,6 +4520,7 @@ emit_block(struct ir3_context *ctx, nir_block *nblock)
        ctx->cur_instr = instr;
        emit_instr(ctx, instr);
        ctx->cur_instr = NULL;
@@ -98,8 +105,11 @@ index 20268c6d5e2..c4a1cadfa60 100644
        if (ctx->error)
           return;
     }
+-- 
+2.43.0
 
-From fa6454e83245618d6ca306d85ebd025695962bad Mon Sep 17 00:00:00 2001
+
+From f025c4c52dc9788deeda76b5f776575e4938b3a2 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Wed, 23 Sep 2026 10:21:48 +0200
 Subject: [PATCH 2/2] ir3: add opt_absneg pass
@@ -135,6 +145,7 @@ Cat2: 3317376 -> 3302513 (-0.45%)
 Cat7: 238931 -> 239463 (+0.22%); split: -0.07%, +0.29%
 
 Signed-off-by: Job Noorman <jnoorman@igalia.com>
+(cherry picked from commit c043914a3b3bf1337331dbac063a888f07d0dc25)
 ---
  src/freedreno/ir3/ir3.h              |   1 +
  src/freedreno/ir3/ir3_compiler_nir.c |   1 +
@@ -144,10 +155,10 @@ Signed-off-by: Job Noorman <jnoorman@igalia.com>
  create mode 100644 src/freedreno/ir3/ir3_opt_absneg.c
 
 diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
-index 401351d6839..3be4e07d5c5 100644
+index 5da13d8d823..0a8fe2bf42c 100644
 --- a/src/freedreno/ir3/ir3.h
 +++ b/src/freedreno/ir3/ir3.h
-@@ -2296,6 +2296,7 @@ is_war_hazard_producer(struct ir3_instruction *instr)
+@@ -2301,6 +2301,7 @@ is_war_hazard_producer(struct ir3_instruction *instr)
  bool ir3_cleanup_rpt(struct ir3 *ir, struct ir3_shader_variant *v);
  bool ir3_merge_rpt(struct ir3 *ir, struct ir3_shader_variant *v);
  bool ir3_opt_predicates(struct ir3 *ir, struct ir3_shader_variant *v);
@@ -156,10 +167,10 @@ index 401351d6839..3be4e07d5c5 100644
  bool ir3_insert_alias_tex(struct ir3 *ir);
  bool ir3_create_alias_rt(struct ir3 *ir, struct ir3_shader_variant *v);
 diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
-index c4a1cadfa60..ce2c1036325 100644
+index 017c53bd2ab..ab053678934 100644
 --- a/src/freedreno/ir3/ir3_compiler_nir.c
 +++ b/src/freedreno/ir3/ir3_compiler_nir.c
-@@ -6113,6 +6113,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+@@ -6141,6 +6141,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
        progress |= IR3_PASS(ir, ir3_dce, so);
        progress |= IR3_PASS(ir, ir3_opt_predicates, so);
        progress |= IR3_PASS(ir, ir3_shared_fold);
@@ -169,7 +180,7 @@ index c4a1cadfa60..ce2c1036325 100644
     progress = IR3_PASS(ir, ir3_create_alias_tex_regs);
 diff --git a/src/freedreno/ir3/ir3_opt_absneg.c b/src/freedreno/ir3/ir3_opt_absneg.c
 new file mode 100644
-index 00000000000..37e074bb23c
+index 00000000000..a041d5dfafd
 --- /dev/null
 +++ b/src/freedreno/ir3/ir3_opt_absneg.c
 @@ -0,0 +1,201 @@
@@ -386,3 +397,6 @@ index 6e94d2c6a54..962a53c7f2a 100644
    'ir3_opt_predicates.c',
    'ir3_postsched.c',
    'ir3_preamble.c',
+-- 
+2.43.0
+

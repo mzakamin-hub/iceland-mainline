@@ -1,4 +1,8 @@
-From f9a976b7c5a6824b6008a8611d9e590a622d5c57 Mon Sep 17 00:00:00 2001
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9130
+Source:  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43272 (open MR), head 61e4f611d6152c603a62175207578fe2341dc586
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From c7dcb920b0f30a133b4aaa64fea241ed0a8c5382 Mon Sep 17 00:00:00 2001
 From: Danylo Piliaiev <dpiliaiev@igalia.com>
 Date: Tue, 28 Jul 2026 14:40:57 +0200
 Subject: [PATCH] tu: Synchronize access between no-rast-order and rast-order
@@ -28,15 +32,16 @@ additional explicit synchronization. The change of single_prim_mode
 didn't trigger any synchronization, so we have to do it manually.
 
 Signed-off-by: Danylo Piliaiev <dpiliaiev@igalia.com>
+(cherry picked from commit 61e4f611d6152c603a62175207578fe2341dc586)
 ---
  src/freedreno/vulkan/tu_cmd_buffer.cc | 14 ++++++++++++++
  1 file changed, 14 insertions(+)
 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index b9598fd0055..d56e4f9f506 100644
+index 695acde3401..84177b03a14 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -8711,6 +8711,20 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8804,6 +8804,20 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
     if (cmd->state.dirty & TU_CMD_DIRTY_FS)
        tu_flush_dynamic_input_attachments<CHIP>(cmd);
  
@@ -57,3 +62,6 @@ index b9598fd0055..d56e4f9f506 100644
     tu_emit_cache_flush_renderpass<CHIP>(cmd);
  
    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-- 
+2.43.0
+

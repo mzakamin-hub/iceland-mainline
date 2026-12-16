@@ -1,13 +1,13 @@
-OnePlus Pad 4 (Adreno 840) Mesa package: armada A8xx GL hang fix
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9142
 Source:  https://github.com/armada-os/armada/pull/894 (merged 14 Nov 2026, head 1b42e4a9ba9a3093c0d9abb7b30022b681e7b2d0),
          packages/mesa/patches/0017-freedreno-a8xx-rb-done-ts-after-each-draw.patch
 Author:  Armada contributors (Armada <armada@armadaos.dev>); tested by them on an AYN Odin 3 (Adreno 830)
 Licence: MIT, the licence of the Mesa freedreno code it modifies (Armada LICENSE.md: "Modifications to bundled
          software are licensed under the terms of the software being modified"). Credit kept in the commit author.
 Review:  not in Mesa upstream; no Mesa MR. A8xx only (CHIP >= A8XX); freedreno GL (gallium) only, not turnip.
-Apply:   applies on staging/26.3 6cd33b7f68ee after the patches before it, without conflict or backport
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
 
-From 9814cec5e521a24cdcbcf1deffe867ce9b6f8d05 Mon Sep 17 00:00:00 2001
+From f516071ea35349f449e43c009f4a4036f6760b56 Mon Sep 17 00:00:00 2001
 From: Armada <armada@armadaos.dev>
 Date: Sat, 21 Nov 2026 21:40:45 +0200
 Subject: [PATCH] freedreno/a8xx: emit an RB_DONE_TS event after each draw
@@ -40,10 +40,10 @@ index e27d81aa000..71b96cec3f0 100644
  
  #define control_ptr(fd6_ctx, member)                                           \
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
-index d9840c07962..1c375679b97 100644
+index 4492132ba0b..2205a92afef 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
-@@ -556,6 +556,26 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+@@ -607,6 +607,26 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
  
     flush_streamout<CHIP>(ctx, cs, &emit);
  
@@ -70,3 +70,6 @@ index d9840c07962..1c375679b97 100644
     fd_context_all_clean(ctx);
  }
  
+-- 
+2.43.0
+

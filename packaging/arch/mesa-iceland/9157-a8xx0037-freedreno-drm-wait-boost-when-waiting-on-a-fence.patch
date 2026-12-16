@@ -1,0 +1,91 @@
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9157
+Source:  https://github.com/joonhoekim/mesa-a8xx patches/0037-freedreno-drm-ask-for-wait-boost-when-waiting-on-a-f.patch at commit 12821ca8b24ce73929d1df7d1c84206568437843 (base mesa main f490b6723c60)
+Review:  not sent to Mesa upstream (no MR); taken by the project's decision (see wf/mesa3/BUILD-REPORT.md)
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From 0011a396a3e1d1440e5415355ddccf659b230d99 Mon Sep 17 00:00:00 2001
+From: Joonhoe Kim <26rote@gmail.com>
+Date: Tue, 6 Oct 2026 10:53:52 +0900
+Subject: [PATCH] freedreno/drm: ask for wait boost when waiting on a fence
+
+The kernel raises the GPU clock for a fence that someone waits on when the
+wait carries MSM_WAIT_FENCE_BOOST (msm 1.11, Linux 6.4), but nothing in
+Mesa sets it. Without it, work that keeps the GPU less than half busy in
+short bursts while the CPU waits for each result, as many OpenCL and
+readback-heavy GL workloads do, stays at the lowest clocks: simple_ondemand
+only sees the busy fraction of each 50 ms window.
+
+Pass the flag from fd_pipe_wait when the kernel supports it. Turnip, which
+shares the helper, keeps passing no flags.
+
+Assisted-by: LLM
+Signed-off-by: Joonhoe Kim <26rote@gmail.com>
+---
+ src/freedreno/drm/freedreno_drmif.h    | 1 +
+ src/freedreno/drm/msm/msm_common.h     | 4 +++-
+ src/freedreno/drm/msm/msm_pipe.c       | 4 +++-
+ src/freedreno/vulkan/tu_knl_drm_msm.cc | 2 +-
+ 4 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+index 4bad63a950a..5b806870844 100644
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -178,6 +178,7 @@ enum fd_version {
+    FD_VERSION_SUSPENDS = 7,            /* Adds MSM_PARAM_SUSPENDS to detect device suspend */
+    FD_VERSION_CACHED_COHERENT = 8,     /* Adds cached-coherent support (a6xx+) */
+    FD_VERSION_VA_SIZE = 9,
++   FD_VERSION_WAIT_BOOST = 11,         /* adds MSM_WAIT_FENCE_BOOST and MSM_PREP_BOOST */
+ };
+ enum fd_version fd_device_version(struct fd_device *dev);
+ void fd_device_disable_explicit_sync_heuristic(struct fd_device *dev);
+diff --git a/src/freedreno/drm/msm/msm_common.h b/src/freedreno/drm/msm/msm_common.h
+index cb3718f53de..4c669244bf8 100644
+--- a/src/freedreno/drm/msm/msm_common.h
++++ b/src/freedreno/drm/msm/msm_common.h
+@@ -245,10 +245,12 @@ get_abs_timeout(struct drm_msm_timespec *tv, uint64_t ns)
+ }
+ 
+ static int
+-msm_common_wait_fence(int fd, uint32_t queue_id, int fence, uint64_t timeout_ns)
++msm_common_wait_fence(int fd, uint32_t queue_id, int fence, uint64_t timeout_ns,
++                      uint32_t flags)
+ {
+    struct drm_msm_wait_fence req = {
+       .fence = fence,
++      .flags = flags,
+       .queueid = queue_id,
+    };
+ 
+diff --git a/src/freedreno/drm/msm/msm_pipe.c b/src/freedreno/drm/msm/msm_pipe.c
+index cf644549ce7..8e1ea57de2a 100644
+--- a/src/freedreno/drm/msm/msm_pipe.c
++++ b/src/freedreno/drm/msm/msm_pipe.c
+@@ -103,8 +103,10 @@ msm_pipe_set_param(struct fd_pipe *pipe, enum fd_param_id param, uint64_t value)
+ static int
+ msm_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence, uint64_t timeout)
+ {
++   uint32_t flags = fd_device_version(pipe->dev) >= FD_VERSION_WAIT_BOOST ?
++                    MSM_WAIT_FENCE_BOOST : 0;
+    int ret = msm_common_wait_fence(pipe->dev->fd, to_msm_pipe(pipe)->queue_id,
+-                                   fence->kfence, timeout);
++                                   fence->kfence, timeout, flags);
+    if (ret && (ret != -ETIMEDOUT)) {
+       ERROR_MSG("wait-fence failed! %d (%s)", ret, strerror(errno));
+    }
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index 23c8426bf4f..ccb197605f6 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -257,7 +257,7 @@ tu_wait_fence(struct tu_device *dev,
+    if (fence < 0)
+       return VK_SUCCESS;
+ 
+-   int ret = msm_common_wait_fence(dev->fd, queue_id, fence, timeout_ns);
++   int ret = msm_common_wait_fence(dev->fd, queue_id, fence, timeout_ns, 0);
+    if (ret) {
+       if (ret == -ETIMEDOUT) {
+          return VK_TIMEOUT;
+-- 
+2.43.0
+

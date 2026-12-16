@@ -1,4 +1,8 @@
-From 014bd66ffaf8a3326ed3bea398b70a09252c21a1 Mon Sep 17 00:00:00 2001
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9129
+Source:  https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43714 (open MR), head d535d9fc38684295f8099dbe01f60214cf689e5a
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From bc1bd22c765268a194624f8c61c02b768352adb0 Mon Sep 17 00:00:00 2001
 From: Connor Abbott <cwabbott0@gmail.com>
 Date: Wed, 12 Aug 2026 14:55:09 -0400
 Subject: [PATCH] tu: Don't flush for sysmem resolves if there are no resolves
@@ -8,15 +12,16 @@ dynamic-rendering case we always set resolve_attachments, even if all
 the resolve attachments were NULL.
 
 Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43714>
+(cherry picked from commit d535d9fc38684295f8099dbe01f60214cf689e5a)
 ---
  src/freedreno/vulkan/tu_cmd_buffer.cc | 14 ++++++++++++++
  1 file changed, 14 insertions(+)
 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index c3a15fba837..b9598fd0055 100644
+index bae6029c11b..695acde3401 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -1919,7 +1919,21 @@ tu6_emit_sysmem_resolves(struct tu_cmd_buffer *cmd,
+@@ -1999,7 +1999,21 @@ tu6_emit_sysmem_resolves(struct tu_cmd_buffer *cmd,
                           struct tu_cs *cs,
                           const struct tu_subpass *subpass)
  {
@@ -38,3 +43,6 @@ index c3a15fba837..b9598fd0055 100644
        /* From the documentation for vkCmdNextSubpass, section 7.4 "Render Pass
         * Commands":
         *
+-- 
+2.43.0
+
