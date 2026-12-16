@@ -1,0 +1,7 @@
+# fastrpc-iceland: the compute DSP (CDSP / NPU) for the logged-in seat user.
+# 60-hexagonrpc.rules (hexagonrpc package) keeps every fastrpc node at group
+# fastrpc 0660 for hexagonrpcd (sensors on the ADSP, audio PD). This rule only
+# adds a seat ACL (uaccess) on the non-secure CDSP node, so desktop apps can
+# run NPU work without joining the fastrpc group. ADSP / SDSP and the secure
+# CDSP node stay as they are.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-cdsp", TAG+="uaccess"

@@ -1,0 +1,10 @@
+# qualcomm/fastrpc board configuration for the OnePlus Pad 4 (iceland, SM8850 kaanapali).
+# Read by libcdsprpc from /usr/share/qcom/conf.d/*.yaml; the machine key is the
+# device-tree model (/sys/firmware/devicetree/base/model). DSP_LIBRARY_PATH is
+# relative to /usr/share/qcom; the DSP shells (fastrpc_shell_3,
+# fastrpc_shell_unsigned_3) live in its cdsp/ subdirectory (iceland-firmware).
+# Without this file every CDSP session fails (0x80000580; tablet run 13 Dec 2026).
+machines:
+  OnePlus Pad 4:
+    DSP_LIBRARY_PATH: kaanapali/OnePlus/iceland/dsp
+    CDSP_ARCH: v81

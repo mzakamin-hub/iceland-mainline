@@ -1,0 +1,5 @@
+# Optional, not part of the fastrpc-iceland package: CDSP / NPU access for the npu group (see fastrpc-npu.sysusers.conf).
+# An ACL on the non-secure CDSP node only; hexagonrpcd keeps group fastrpc on every node, and the ADSP, SDSP and the
+# secure CDSP node stay unchanged. Install as /etc/udev/rules.d/63-fastrpc-cdsp-npu.rules, then
+# udevadm trigger -c add /dev/fastrpc-cdsp. For a service instead of a user: SupplementaryGroups=npu in its unit.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-cdsp", RUN+="/usr/bin/setfacl -m g:npu:rw $env{DEVNAME}"

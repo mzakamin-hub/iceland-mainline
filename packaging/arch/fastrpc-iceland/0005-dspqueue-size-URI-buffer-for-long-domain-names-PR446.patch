@@ -1,0 +1,45 @@
+From 97eb7d96fdeaa70c5fb786847ffda2a4a23f58f2 Mon Sep 17 00:00:00 2001
+From: Anandu Krishnan E <anandu.e@oss.qualcomm.com>
+Date: Thu, 3 Dec 2026 18:18:42 +0530
+Subject: [PATCH] fastrpc: dspqueue: size URI buffer for long domain names
+
+FASTRPC_URI_BUF_LEN budgeted the length of "&_dom=cdsp1" plus a single-
+digit session, which assumes a domain name of at most five characters.
+Dynamically discovered HPASS domains have longer names (e.g. "hpass5001"),
+so appending "&_dom=<name>&_session=<id>" to the module URI overran the
+buffer that dspqueue sizes with this macro.
+
+Budget the longest real domain name (MAX_DOMAIN_NAMELEN) plus a full
+uint32 session id and the terminating NUL instead, so the computed URI
+fits for every discovered domain.
+
+Signed-off-by: Anandu Krishnan E <anandu.e@oss.qualcomm.com>
+---
+ inc/fastrpc_internal.h | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/inc/fastrpc_internal.h b/inc/fastrpc_internal.h
+index 9f95dc6..b5e54c7 100644
+--- a/inc/fastrpc_internal.h
++++ b/inc/fastrpc_internal.h
+@@ -261,10 +261,14 @@ bool fastrpc_is_valid_effec_domain(int effec_domain_id);
+ // URI string of Domain. Domain name needs to be appended to domain URI.
+ #define FASTRPC_DOMAIN_URI "&_dom="
+ 
+-/* Additional URI length required to add domain and session information to URI
+- * Two extra characters for session ID > 9 and domain name more than 4 characters.
++/*
++ * Additional URI length for appending "&_dom=<name>&_session=<id>" to a
++ * module URI. Covers the longest domain name (MAX_DOMAIN_NAMELEN) and a
++ * full uint32 session id.
+  */
+-#define FASTRPC_URI_BUF_LEN (strlen(CDSP1_DOMAIN) + strlen(FASTRPC_SESSION1_URI) + 2)
++#define FASTRPC_URI_BUF_LEN (strlen(FASTRPC_DOMAIN_URI) + MAX_DOMAIN_NAMELEN + \
++			     strlen(FASTRPC_SESSION_URI) + 10 /* max digits in a uint32 session id */ \
++			     + 1 /* NUL */)
+ 
+ /**
+  * Maximum values of enums exposed in remote
+-- 
+2.43.0
+

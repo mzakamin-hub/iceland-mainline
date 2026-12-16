@@ -1,0 +1,58 @@
+From 2c76ce26d09a243238e89584387a09a9bdad10da Mon Sep 17 00:00:00 2001
+From: Dhruv Menon <dhrumeno@qti.qualcomm.com>
+Date: Fri, 27 Nov 2026 12:01:23 +0530
+Subject: [PATCH] fix: fix size truncation in ioctl_munmap
+
+ioctl_munmap() used 'int' for the length parameter, truncating the
+size_t values from callers before writing them into the kernel ioctl's
+__u64 length fields. Any mapping > INT_MAX (~2 GiB) would pass a
+sign-extended garbage size to the kernel.
+
+Fix the declaration (fastrpc_internal.h) and definition (fastrpc_ioctl.c)
+to use size_t, and drop the now-redundant (ssize_t) cast in the MUNMAP_64
+path.
+
+Signed-off-by: Dhruv Menon <dhrumeno@qti.qualcomm.com>
+---
+ inc/fastrpc_internal.h | 2 +-
+ src/fastrpc_ioctl.c    | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/inc/fastrpc_internal.h b/inc/fastrpc_internal.h
+index 3e70c1f..e19ad5d 100644
+--- a/inc/fastrpc_internal.h
++++ b/inc/fastrpc_internal.h
+@@ -516,7 +516,7 @@ int ioctl_init(int dev, uint32_t flags, int attr, unsigned char* shell, int shel
+ int ioctl_invoke(int dev, int req, remote_handle handle, uint32_t sc, void* pra, int* fds, unsigned int* attrs, unsigned int* crc, uint64_t* perf_kernel, uint64_t* perf_dsp);
+ int ioctl_invoke2_notif(int dev, int *domain, int *session, int *status);
+ int ioctl_mmap(int dev, int req, uint32_t flags, int attr, int fd, int offset, size_t len, uintptr_t vaddrin, uint64_t* vaddr_out);
+-int ioctl_munmap(int dev, int req, int attr, void* buf, int fd, int len, uint64_t vaddr);
++int ioctl_munmap(int dev, int req, int attr, void* buf, int fd, size_t len, uint64_t vaddr);
+ int ioctl_getperf(int dev, int keys, void *data, int *datalen);
+ int ioctl_getinfo(int dev, uint32_t *info);
+ int ioctl_getdspinfo(int dev, int domain, uint32_t attr_id, uint32_t *cap);
+diff --git a/src/fastrpc_ioctl.c b/src/fastrpc_ioctl.c
+index 22d7418..41a59a1 100644
+--- a/src/fastrpc_ioctl.c
++++ b/src/fastrpc_ioctl.c
+@@ -103,7 +103,7 @@ int ioctl_mmap(int dev, int req, uint32_t flags, int attr, int fd, int offset,
+   return ioErr;
+ }
+ 
+-int ioctl_munmap(int dev, int req, int attr, void *buf, int fd, int len,
++int ioctl_munmap(int dev, int req, int attr, void *buf, int fd, size_t len,
+                  uint64_t vaddr) {
+   int ioErr = AEE_SUCCESS;
+ 
+@@ -121,7 +121,7 @@ int ioctl_munmap(int dev, int req, int attr, void *buf, int fd, int len,
+   case MUNMAP_64: {
+     struct fastrpc_ioctl_req_munmap unmap = {0};
+     unmap.vaddrout = vaddr;
+-    unmap.size = (ssize_t)len;
++    unmap.size = len;
+     ioErr = ioctl(dev, FASTRPC_IOCTL_MUNMAP, (unsigned long)&unmap);
+   } break;
+   default:
+-- 
+2.43.0
+

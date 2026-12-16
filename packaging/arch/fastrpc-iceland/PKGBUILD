@@ -1,0 +1,113 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC2154
+# Maintainer: iceland project
+# qualcomm/fastrpc userspace library for the OnePlus Pad 4 (iceland, SM8850).
+# Upstream commit (newest at preparation time, verified by a shallow clone
+# of https://github.com/qualcomm/fastrpc.git on 13 Dec 2026):
+_commit=cee3789f0dad7238908acf3c6fded7d17a71ba6a
+pkgname=fastrpc-iceland
+pkgver=0.0.1.r264.gcee3789
+pkgrel=7
+pkgdesc='Qualcomm FastRPC userspace library (CDSP/ADSP) for iceland: DMA-handle reverse-RPC capability stored, optional udmabuf rpcmem backend, CPU latency QoS, NPU access for the seat user, munmap >2 GiB size fix, dspqueue URI/session fixes, sliced dspqueue fallback signal waits'
+arch=(aarch64)
+url='https://github.com/qualcomm/fastrpc'
+license=('BSD-3-Clause')
+depends=(glibc libyaml libbsd)
+makedepends=(git autoconf automake libtool pkgconf)
+source=("git+https://github.com/qualcomm/fastrpc.git#commit=$_commit"
+        '0001-store-dma-handle-reverse-rpc-capability.patch'
+        '0002-udmabuf-rpcmem-backend.patch'
+        '0003-pm-qos-cpu-dma-latency.patch'
+        '0004-fix-size-truncation-in-ioctl_munmap-PR429.patch'
+        '0005-dspqueue-size-URI-buffer-for-long-domain-names-PR446.patch'
+        '0006-dspqueue-session-concurrency-and-leak-gaps-PR446.patch'
+        '0007-dspqueue-slice-fallback-signal-waits.patch'
+        '50-fastrpc.conf'
+        '61-fastrpc-cdsp.rules'
+        '62-cpu-dma-latency.rules'
+        'README.dsp'
+        'iceland.yaml')
+sha256sums=('SKIP'
+            '1c373e8573dc74b83d2c260f0b6ca380fdbf63fb8865812474f06666461b7d37'
+            '1a8de5d59bd43ce38c64974b4b386cb4cbe7b2c0734be0323eae181fa264c011'
+            '932759842833ea51cea96c93bcfc432839d38e4355f2dbbc6f095ba7d0fdc625'
+            '9eaf49cd8b1c8b46f7b2cdd6edcd50931b52f6910abe1a9a6f0c6e06ac5a6185'
+            '88df2ab53f6b63204614e5d9fddb2a94c2f6ea01f072957a8768214f310c2c90'
+            '29e9280ab25b0d7fa06eb09badfb98a125f7eecd74777dcc8e083d0e156c031f'
+            'adacaa4e0c1aa1d5755e98740068d5eb3a17f1d44dcce5385b78606b92549847'
+            '9a72cddb1150c1bed648efaacf93f6c03eabfdf0701aa257f688c40597723a34'
+            '668a26c9af4abc59d9873d11ebd1f179b8deaedaa6acf547fb903674a6827ab7'
+            '5c5b4eaeedcaa0f3c187c5a94853ace0524458b4d58dd6f1b983e3662b04357d'
+            'b7d8b01d5dd9d5624136c0ad04b19742148697dac50a931c2839966f5d7cf8f2'
+            '8611c1f6b9ddd995b4cc3cc8061416b3ad3a666e1d4905994500bc892f24d5d8')
+
+prepare() {
+  cd fastrpc || exit 1
+  patch -Np1 -i "$srcdir/0001-store-dma-handle-reverse-rpc-capability.patch"
+  patch -Np1 -i "$srcdir/0002-udmabuf-rpcmem-backend.patch"
+  # pkgrel 5 (F7): RPC_PM_QOS -> /dev/cpu_dma_latency vote (best effort)
+  patch -Np1 -i "$srcdir/0003-pm-qos-cpu-dma-latency.patch"
+  # pkgrel 6: upstream PR #429 (open): ioctl_munmap length int -> size_t (maps > 2 GiB)
+  patch -Np1 -i "$srcdir/0004-fix-size-truncation-in-ioctl_munmap-PR429.patch"
+  # pkgrel 6: upstream PR #446 (open, 2 commits): dspqueue URI buffer sized for dynamic
+  # domain names (nsp1000 / hpass5001), dspqueue/session close+init races and leaks
+  patch -Np1 -i "$srcdir/0005-dspqueue-size-URI-buffer-for-long-domain-names-PR446.patch"
+  patch -Np1 -i "$srcdir/0006-dspqueue-session-concurrency-and-leak-gaps-PR446.patch"
+  # pkgrel 7: without kernel DSPSIGNAL support (mainline), dspqueue read/peek/write waits
+  # on the RPC fallback path in slices (DSPQUEUE_FALLBACK_SLICE_US, default 1000 us, 0 = off)
+  # and re-check the queue, so a lost DSP->CPU wake-up costs <= 1 slice, not the timeout.
+  patch -Np1 -i "$srcdir/0007-dspqueue-slice-fallback-signal-waits.patch"
+}
+
+build() {
+  cd fastrpc || exit 1
+  autoreconf -is
+  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
+  make -j"$(nproc)"
+}
+
+# No check(): upstream's fastrpc_test needs a live Hexagon DSP
+# (/dev/fastrpc-*), which a build container does not have; it is run on the
+# tablet.
+
+package() {
+  cd fastrpc || exit 1
+  make DESTDIR="$pkgdir" install
+
+  # Dev symlink: libtool installs libcdsprpc.so.1.0.0 plus the soname symlink
+  # libcdsprpc.so.1. Linkers (-lcdsprpc) and dlopen("libcdsprpc.so") users such
+  # as QNN's libQnnHtpV81Stub.so (DT_NEEDED libcdsprpc.so) need the plain name.
+  if [ -e "$pkgdir/usr/lib/libcdsprpc.so.1.0.0" ]; then
+    ln -sf libcdsprpc.so.1.0.0 "$pkgdir/usr/lib/libcdsprpc.so"
+  fi
+
+  # pkgrel 5: the env file no longer sets DSP_LIBRARY_PATH (it hid clients'
+  # ADSP_LIBRARY_PATH); it only documents the search order.
+  install -Dm0644 "$srcdir/50-fastrpc.conf" "$pkgdir/etc/environment.d/50-fastrpc.conf"
+  # pkgrel 4: board config (DSP shell path) for the OnePlus Pad 4; without it every CDSP session fails.
+  install -Dm0644 "$srcdir/iceland.yaml" "$pkgdir/usr/share/qcom/conf.d/iceland.yaml"
+
+  # pkgrel 5: /usr/lib/dsp, the default skel directory (in the built-in search list)
+  install -d "$pkgdir/usr/lib/dsp"
+  install -Dm0644 "$srcdir/README.dsp" "$pkgdir/usr/share/doc/$pkgname/README.dsp"
+  # pkgrel 5: CDSP node for the seat user (uaccess); ADSP/SDSP untouched
+  install -Dm0644 "$srcdir/61-fastrpc-cdsp.rules" "$pkgdir/usr/lib/udev/rules.d/61-fastrpc-cdsp.rules"
+  # optional, documentation only: seat user may hold a CPU latency vote
+  install -Dm0644 "$srcdir/62-cpu-dma-latency.rules" "$pkgdir/usr/share/doc/$pkgname/62-cpu-dma-latency.rules"
+
+  # pkgrel 3 (13 Dec 2026, first tablet install): Arch's /usr/sbin is a
+  # symlink owned by filesystem, so a real usr/sbin dir conflicts. The units'
+  # ExecStart=/usr/sbin/... still resolves through that symlink.
+  if [ -d "$pkgdir/usr/sbin" ]; then
+    install -d "$pkgdir/usr/bin"
+    mv "$pkgdir"/usr/sbin/* "$pkgdir/usr/bin/"
+    rmdir "$pkgdir/usr/sbin"
+  fi
+  # pkgrel 3: hexagonrpcd owns the ADSP (sensors) and the audio PD on iceland;
+  # the upstream rule would auto-start adsprpcd / adsprpcd_audiopd / cdsprpcd
+  # at boot and set the nodes to 0640. Ship it as a reference copy only.
+  if [ -f "$pkgdir/usr/lib/udev/rules.d/60-fastrpc.rules" ]; then
+    install -d "$pkgdir/usr/share/doc/$pkgname"
+    mv "$pkgdir/usr/lib/udev/rules.d/60-fastrpc.rules" "$pkgdir/usr/share/doc/$pkgname/60-fastrpc.rules.upstream"
+  fi
+}

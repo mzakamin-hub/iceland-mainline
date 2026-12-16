@@ -1,0 +1,2 @@
+# fastrpc-iceland has no archive sources: the upstream source is the git commit in source=()
+# (https://github.com/qualcomm/fastrpc, cee3789f0dad7238908acf3c6fded7d17a71ba6a); makepkg clones it.

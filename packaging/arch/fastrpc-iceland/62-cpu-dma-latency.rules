@@ -1,0 +1,5 @@
+# OPTIONAL (shipped as documentation only, not active): let the seat user hold a
+# CPU latency QoS vote, so FastRPC clients' RPC_PM_QOS requests take effect.
+# Cost: any app of the logged-in user can then keep the CPUs out of deep idle.
+# To enable: cp to /etc/udev/rules.d/ and `udevadm trigger -c add /dev/cpu_dma_latency`.
+SUBSYSTEM=="misc", KERNEL=="cpu_dma_latency", TAG+="uaccess"

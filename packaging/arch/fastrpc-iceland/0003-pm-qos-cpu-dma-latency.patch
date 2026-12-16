@@ -1,0 +1,99 @@
+From: iceland project
+Subject: [PATCH] fastrpc: honour RPC_PM_QOS through /dev/cpu_dma_latency on Linux
+
+The upstream kernel driver has no PM QoS control, so DSPRPC_CONTROL_LATENCY
+with RPC_PM_QOS was acknowledged and dropped. Keep one process-wide fd on
+/dev/cpu_dma_latency holding the lowest requested latency while QoS is on;
+RPC_DISABLE_QOS or process exit releases it. Best effort: no access to the
+node (it is root-only unless a udev rule grants it) logs one warning and
+behaves as before. FASTRPC_PM_QOS=0 disables it.
+
+Stock Android on this SoC votes 235 us for FastRPC calls (qcom,rpc-latency-us)
+and the CDSP request manager 70 us on CPUs 0-1.
+---
+--- a/src/fastrpc_apps_user.c
++++ b/src/fastrpc_apps_user.c
+@@ -17,6 +17,7 @@
+ #include <ctype.h>
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <inttypes.h>
+ #include <limits.h>
+ #include <pthread.h>
+@@ -2313,6 +2314,60 @@
+   return nErr;
+ }
+ 
++/*
++ * iceland: honour RPC_PM_QOS on Linux through the kernel's CPU latency QoS
++ * (/dev/cpu_dma_latency). The upstream FastRPC driver has no PM QoS ioctl, so
++ * the request used to be dropped. The vote lives as long as the fd is open:
++ * one process-wide fd, the lowest latency asked for wins, RPC_DISABLE_QOS (or
++ * process exit) drops it. No permission on the node = warn once, carry on
++ * (same result as before). FASTRPC_PM_QOS=0 in the environment switches it off.
++ */
++static pthread_mutex_t pmqos_mut = PTHREAD_MUTEX_INITIALIZER;
++static int pmqos_fd = -1;
++static int32_t pmqos_val = INT32_MAX;
++static int pmqos_warned;
++
++static void fastrpc_cpu_latency_vote(uint32_t latency_us) {
++  const char *env = getenv("FASTRPC_PM_QOS");
++  int32_t v = (latency_us > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)latency_us;
++
++  if (env && env[0] == '0')
++    return;
++  pthread_mutex_lock(&pmqos_mut);
++  if (pmqos_fd < 0) {
++    pmqos_fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
++    if (pmqos_fd < 0) {
++      if (!pmqos_warned)
++        FARF(ALWAYS, "Warning: PM QoS: cannot open /dev/cpu_dma_latency (%s); "
++             "latency request %u us ignored", strerror(errno), latency_us);
++      pmqos_warned = 1;
++      goto unlock;
++    }
++    pmqos_val = INT32_MAX;
++  }
++  if (v < pmqos_val) {
++    if (write(pmqos_fd, &v, sizeof(v)) == (ssize_t)sizeof(v)) {
++      pmqos_val = v;
++      FARF(ALWAYS, "PM QoS: CPU latency vote %d us", v);
++    } else {
++      FARF(ALWAYS, "Warning: PM QoS: write failed (%s)", strerror(errno));
++    }
++  }
++unlock:
++  pthread_mutex_unlock(&pmqos_mut);
++}
++
++static void fastrpc_cpu_latency_drop(void) {
++  pthread_mutex_lock(&pmqos_mut);
++  if (pmqos_fd >= 0) {
++    close(pmqos_fd);
++    pmqos_fd = -1;
++    pmqos_val = INT32_MAX;
++    FARF(ALWAYS, "PM QoS: CPU latency vote dropped");
++  }
++  pthread_mutex_unlock(&pmqos_mut);
++}
++
+ /* fastrpc_set_qos_latency:
+         Send user QoS latency requirement to DSP.
+         DSP will use required features to meet the requirement.
+@@ -2431,11 +2486,12 @@
+       /* Error ignored, currently meeting qos requirement is optional. Consider
+        * to error out in later targets */
+       fastrpc_set_qos_latency(domain, h, FASTRPC_QOS_MAX_LATENCY_USEC);
++      fastrpc_cpu_latency_drop();
+       break;
+     }
+     case RPC_PM_QOS: {
+-      FARF(ALWAYS, "Warning: PM QoS is not supported; ignoring request and returning "
+-           "success for backward compatibility");
++      /* iceland: CPU latency QoS from user space (best effort, never fails the call) */
++      fastrpc_cpu_latency_vote(lp->latency);
+       break;
+     }
+     case RPC_ADAPTIVE_QOS: {

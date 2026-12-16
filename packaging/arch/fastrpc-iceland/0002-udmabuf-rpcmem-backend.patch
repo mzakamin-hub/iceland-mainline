@@ -1,0 +1,321 @@
+diff --git a/src/rpcmem_linux.c b/src/rpcmem_linux.c
+index 7e8a1f2..f9d31c1 100644
+--- a/src/rpcmem_linux.c
++++ b/src/rpcmem_linux.c
+@@ -27,6 +27,7 @@
+  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#define _GNU_SOURCE 1
+ #define FARF_LOW 1
+ 
+ #include <errno.h>
+@@ -38,7 +39,9 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/types.h>
++#include <linux/memfd.h>
+ #include <linux/types.h>
++#include <linux/udmabuf.h>
+ #include <unistd.h>
+ 
+ #include "AEEQList.h"
+@@ -69,8 +72,12 @@ struct dma_heap_allocation_data {
+ #define DMA_HEAP_IOCTL_ALLOC                                                   \
+   _IOWR(DMA_HEAP_IOC_MAGIC, 0x0, struct dma_heap_allocation_data)
+ #define DMA_HEAP_NAME "/dev/dma_heap/system"
++#define UDMABUF_NAME "/dev/udmabuf"
+ static int dmafd = -1;
+ static int rpcfd = -1;
++static int udmabuf_fd = -1;
++static int udmabuf_wanted; /* FASTRPC_RPCMEM_BACKEND=udmabuf, read once in rpcmem_init() */
++static int udmabuf_fallback_logged; /* log the first udmabuf allocation failure only */
+ static QList rpclst;
+ static pthread_mutex_t rpcmt;
+ struct rpc_info {
+@@ -80,14 +87,175 @@ struct rpc_info {
+   size_t size;
+   int fd;
+   int dma;
++  int memfd; /* memfd backing the buffer (udmabuf only), -1 otherwise */
+ };
+ 
++#ifndef MFD_ALLOW_SEALING
++#define MFD_ALLOW_SEALING 0x0002U
++#endif
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 0x0001U
++#endif
++#ifndef F_ADD_SEALS
++#define F_ADD_SEALS 1033
++#endif
++#ifndef F_SEAL_SHRINK
++#define F_SEAL_SHRINK 0x0002
++#endif
++
++/*
++ * udmabuf memory is ordinary cached, page-based memory: it is neither
++ * uncached/noncoherent nor physically contiguous. Only plain cached
++ * allocations from the system (or default) heap may take the udmabuf
++ * path; every other request keeps the existing dma_heap behaviour even
++ * when the backend is switched on. The deprecated RPCMEM_HEAP_* bits
++ * may be ORed into heapid, so compare the low heap id only, but reject
++ * the request if an uncached/noncoherent bit is set in heapid or in
++ * flags. The cached test is the RPCMEM_FLAG_CACHED bit
++ * (RPCMEM_FLAG_UNCACHED is 0): legacy internal callers passing
++ * RPCMEM_HEAP_DEFAULT (0x80000000) in flags therefore stay on dma_heap,
++ * as they did before (this code ignored flags/heapid entirely until
++ * the udmabuf backend existed).
++ */
++static int rpcmem_udmabuf_eligible(int heapid, uint32_t flags) {
++  uint32_t heap = (uint32_t)heapid;
++  uint32_t base_heap = heap & 0x00ffffffu;
++
++  if (!udmabuf_wanted || udmabuf_fd < 0)
++    return 0;
++  if (flags & (RPCMEM_HEAP_UNCACHED | RPCMEM_HEAP_NONCOHERENT))
++    return 0;
++  if (heap & (RPCMEM_HEAP_UNCACHED | RPCMEM_HEAP_NONCOHERENT))
++    return 0;
++  if (!(flags & RPCMEM_FLAG_CACHED))
++    return 0;
++  /* RPCMEM_HEAP_ID_CONTIG (22) and RPCMEM_HEAP_ID_SECURE (9) are not in
++     the accepted set, nor is any other heap. Base heap 0 covers the
++     default heap (including RPCMEM_HEAP_DEFAULT in heapid). */
++  if (base_heap != (uint32_t)RPCMEM_HEAP_ID_SYSTEM && base_heap != 0)
++    return 0;
++  return 1;
++}
++
++/*
++ * Allocate one udmabuf-backed buffer. On success returns 0 and sets
++ * *dmabuf_fd_out (the fd handed to FastRPC / rpcmem_to_fd()) and
++ * *memfd_fd_out (kept in rpc_info so rpcmem_free() can close it after
++ * munmap). On failure returns -1 after closing whatever it opened and
++ * logs once; the caller then falls back to dma_heap for this request,
++ * later requests retry udmabuf.
++ *
++ * The CPU mapping is made by the caller on the memfd, not on the
++ * dma-buf fd: a memfd is plain shmem, so mmap is always supported,
++ * while mmap of a dma-buf depends on the exporter's mmap op. Both
++ * views name the same pages: the dma-buf pins the memfd pages for the
++ * DSP and the memfd mapping is the page-aligned normal-memory view
++ * userspace reads and writes (e.g. with O_DIRECT, which needs
++ * page-aligned memory). Sealing with F_SEAL_SHRINK freezes the size
++ * the dma-buf was created from. The memfd is truncated to the
++ * page-rounded size because UDMABUF_CREATE takes a whole number of
++ * pages.
++ */
++static int rpcmem_alloc_udmabuf(size_t size, int *dmabuf_fd_out,
++                                int *memfd_fd_out) {
++  struct udmabuf_create create_data;
++  size_t rounded_size;
++  int memfd = -1, dmabuf_fd = -1, err = EINVAL, log_it;
++  const char *stage = "size overflow";
++
++  if (size > SIZE_MAX - (PAGE_SIZE - 1))
++    goto bail;
++  rounded_size = (size + PAGE_SIZE - 1) & (size_t)PAGE_MASK;
++
++  stage = "memfd_create";
++  memfd = memfd_create("rpcmem-udmabuf", MFD_ALLOW_SEALING | MFD_CLOEXEC);
++  if (memfd < 0) {
++    err = errno;
++    goto bail;
++  }
++  stage = "ftruncate(memfd)";
++  if (ftruncate(memfd, (off_t)rounded_size) < 0) {
++    err = errno;
++    goto bail;
++  }
++  stage = "F_ADD_SEALS(memfd)";
++  if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
++    err = errno;
++    goto bail;
++  }
++  memset(&create_data, 0, sizeof(create_data));
++  create_data.memfd = (uint32_t)memfd;
++  create_data.flags = UDMABUF_FLAGS_CLOEXEC;
++  create_data.offset = 0;
++  create_data.size = rounded_size;
++  stage = "UDMABUF_CREATE";
++  dmabuf_fd = ioctl(udmabuf_fd, UDMABUF_CREATE, &create_data);
++  if (dmabuf_fd < 0) {
++    err = errno;
++    goto bail;
++  }
++  *dmabuf_fd_out = dmabuf_fd;
++  *memfd_fd_out = memfd;
++  return 0;
++
++bail:
++  if (dmabuf_fd >= 0)
++    close(dmabuf_fd);
++  if (memfd >= 0)
++    close(memfd);
++  pthread_mutex_lock(&rpcmt);
++  log_it = !udmabuf_fallback_logged;
++  udmabuf_fallback_logged = 1;
++  pthread_mutex_unlock(&rpcmt);
++  if (log_it)
++    FARF(ALWAYS,
++         "Warning %d: udmabuf %s failed, falling back to dma_heap for this "
++         "allocation\n",
++         err, stage);
++  return -1;
++}
++
+ 
+ void rpcmem_init() {
++  const char *backend;
++
+   QList_Ctor(&rpclst);
+   pthread_mutex_init(&rpcmt, 0);
+   pthread_mutex_lock(&rpcmt);
+ 
++  /*
++   * Backend selection, read once here (the library constructor calls
++   * rpcmem_init(), so no per-allocation getenv). Unset, "dma_heap" or
++   * any other value keeps the existing dma_heap-only behaviour below
++   * exactly; only the exact value "udmabuf" opts in. If /dev/udmabuf
++   * cannot be opened, log once here and fall back to dma_heap for the
++   * life of the process (udmabuf_wanted stays clear).
++   */
++  backend = getenv("FASTRPC_RPCMEM_BACKEND");
++  if (backend && strcmp(backend, "udmabuf") == 0) {
++    udmabuf_wanted = 1;
++    udmabuf_fd = open(UDMABUF_NAME, O_RDWR | O_CLOEXEC);
++    if (udmabuf_fd < 0) {
++      int err = errno;
++
++      FARF(ALWAYS,
++           "Warning %d: FASTRPC_RPCMEM_BACKEND=udmabuf but unable to open "
++           "%s, falling back to dma_heap\n",
++           err, UDMABUF_NAME);
++      udmabuf_wanted = 0;
++    } else {
++      FARF(ALWAYS,
++           "Info: FASTRPC_RPCMEM_BACKEND=udmabuf, cached system rpcmem "
++           "allocations will use %s\n",
++           UDMABUF_NAME);
++    }
++  } else if (backend && strcmp(backend, "dma_heap") != 0) {
++    FARF(ALWAYS,
++         "Warning: ignoring unknown FASTRPC_RPCMEM_BACKEND=%s, using "
++         "dma_heap\n",
++         backend);
++  }
++
+   dmafd = open(DMA_HEAP_NAME, O_RDONLY | O_CLOEXEC);
+   if (dmafd < 0) {
+     FARF(ALWAYS, "Warning %d: Unable to open %s, falling back to fastrpc ioctl\n", errno, DMA_HEAP_NAME);
+@@ -113,6 +281,12 @@ void rpcmem_deinit() {
+     close(rpcfd);
+     rpcfd = -1;
+   }
++  if (udmabuf_fd != -1) {
++    close(udmabuf_fd);
++    udmabuf_fd = -1;
++  }
++  udmabuf_wanted = 0;
++  udmabuf_fallback_logged = 0;
+   pthread_mutex_unlock(&rpcmt);
+   pthread_mutex_destroy(&rpcmt);
+ }
+@@ -140,14 +314,15 @@ int rpcmem_to_fd_internal(void *po) {
+ int rpcmem_to_fd(void *po) { return rpcmem_to_fd_internal(po); }
+ 
+ void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
+-  struct rpc_info *rinfo;
+-  int nErr = 0, fd = -1;
++  struct rpc_info *rinfo = NULL;
++  int nErr = 0, fd = -1, mmap_fd = -1, use_udmabuf = 0;
++  int udmabuf_eligible = rpcmem_udmabuf_eligible(heapid, flags);
+   struct dma_heap_allocation_data dmabuf = {
+       .len = size,
+       .fd_flags = O_RDWR | O_CLOEXEC,
+   };
+ 
+-  if ((dmafd == -1 && rpcfd == -1) || size == 0) {
++  if (((dmafd == -1 && rpcfd == -1) && !udmabuf_eligible) || size == 0) {
+     FARF(ERROR,
+            "Error: Unable to allocate memory dmaheap fd %d, rpcfd %d, size "
+            "%zu, flags %u",
+@@ -156,8 +331,15 @@ void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
+   }
+ 
+   VERIFY(0 != (rinfo = calloc(1, sizeof(*rinfo))));
++  rinfo->memfd = -1;
+ 
+-  if (dmafd != -1) {
++  if (udmabuf_eligible &&
++      rpcmem_alloc_udmabuf(size, &fd, &rinfo->memfd) == 0) {
++    /* fd is the udmabuf dma-buf fd (returned by rpcmem_to_fd()); the
++       CPU mapping below is made on the memfd kept in rinfo->memfd. */
++    use_udmabuf = 1;
++    mmap_fd = rinfo->memfd;
++  } else if (dmafd != -1) {
+     nErr = ioctl(dmafd, DMA_HEAP_IOCTL_ALLOC, &dmabuf);
+     if (nErr) {
+       FARF(ERROR,
+@@ -167,7 +349,8 @@ void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
+       goto bail;
+     }
+     fd = dmabuf.fd;
+-  } else {
++    mmap_fd = fd;
++  } else if (rpcfd != -1) {
+     struct fastrpc_ioctl_alloc_dma_buf buf;
+ 
+     if (size > SIZE_MAX - PAGE_SIZE) {
+@@ -187,11 +370,20 @@ void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
+       goto bail;
+     }
+     fd = buf.fd;
++    mmap_fd = fd;
++  } else {
++    /* Only reachable when udmabuf was eligible, failed above, and no
++       fallback backend is open. */
++    FARF(ERROR,
++         "Error: no allocation backend available (dmafd %d, rpcfd %d, "
++         "udmabuf %d), size %zu, flags %u",
++         dmafd, rpcfd, udmabuf_fd, size, flags);
++    goto bail;
+   }
+-  rinfo->buf = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  rinfo->buf = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, mmap_fd, 0);
+   if (rinfo->buf == MAP_FAILED) {
+     rinfo->buf = NULL;
+-    FARF(ERROR, "Error %d: mmap failed for fd %d size %zu", errno, fd, size);
++    FARF(ERROR, "Error %d: mmap failed for fd %d size %zu", errno, mmap_fd, size);
+     goto bail;
+   }
+   rinfo->fd = fd;
+@@ -200,13 +392,16 @@ void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
+   pthread_mutex_lock(&rpcmt);
+   QList_AppendNode(&rpclst, &rinfo->qn);
+   pthread_mutex_unlock(&rpcmt);
+-  FARF(RUNTIME_RPC_HIGH, "Allocted memory from DMA heap fd %d ptr %p orig ptr %p\n",
+-       rinfo->fd, rinfo->aligned_buf, rinfo->buf);
++  FARF(RUNTIME_RPC_HIGH, "Allocted memory from %s fd %d ptr %p orig ptr %p\n",
++       use_udmabuf ? "udmabuf" : "DMA heap", rinfo->fd, rinfo->aligned_buf,
++       rinfo->buf);
+   remote_register_buf(rinfo->buf, rinfo->size, rinfo->fd);
+   return rinfo->aligned_buf;
+ bail:
+   if (fd >= 0)
+     close(fd);
++  if (rinfo && rinfo->memfd >= 0)
++    close(rinfo->memfd);
+   if (rinfo)
+     free(rinfo);
+   return NULL;
+@@ -230,6 +425,8 @@ void rpcmem_free_internal(void *po) {
+     remote_register_buf(rfree->buf, rfree->size, -1);
+     munmap(rfree->buf, rfree->size);
+     close(rfree->fd);
++    if (rfree->memfd >= 0)
++      close(rfree->memfd); /* udmabuf only; -1 for dma_heap/fastrpc-ioctl */
+     free(rfree);
+   }
+   return;

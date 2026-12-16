@@ -1,0 +1,14 @@
+diff --git a/src/fastrpc_apps_user.c b/src/fastrpc_apps_user.c
+index 0720a6f..5c2e37b 100644
+--- a/src/fastrpc_apps_user.c
++++ b/src/fastrpc_apps_user.c
+@@ -4576,7 +4576,8 @@ static int domain_init(int domain, int *dev) {
+             ret);
+   }
+   fastrpc_perf_init(hlist_lookup(domain)->dev, domain);
+-  get_dsp_dma_reverse_rpc_map_capability(domain);
++  hlist_lookup(domain)->dma_handle_reverse_rpc_map_capability =
++      get_dsp_dma_reverse_rpc_map_capability(domain);
+   hlist_lookup(domain)->state = FASTRPC_DOMAIN_STATE_INIT;
+   hlist_lookup(domain)->ref = 0;
+   pthread_mutex_unlock(&hlist_lookup(domain)->mut);

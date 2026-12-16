@@ -1,0 +1,8 @@
+# Optional, not part of the fastrpc-iceland package; goes with 63-fastrpc-cdsp-npu.rules.
+# The npu group reaches /dev/fastrpc-cdsp through a group ACL. libcdsprpc's rpcmem also needs the dma-buf system
+# heap: without it rpcmem falls back to the FASTRPC_IOCTL_ALLOC_DMA_BUFF ioctl, whose dma_alloc_coherent buffers must
+# fit the CDSP context bank's 32-bit coherent IOVA window, size-aligned (no buffer > 512 MiB once two 1 GiB weight
+# chunks are in, no single 2 GiB buffer at all). This gives the npu group the system heap only (the CMA heaps stay
+# root-only, as iceland-device's 71-iceland-dma-heap.rules wants). The seat user's uaccess ACL is not touched.
+# Install as /etc/udev/rules.d/64-fastrpc-npu-dma-heap.rules.
+SUBSYSTEM=="dma_heap", KERNEL=="system", RUN+="/usr/bin/setfacl -m g:npu:rw /dev/dma_heap/system"
