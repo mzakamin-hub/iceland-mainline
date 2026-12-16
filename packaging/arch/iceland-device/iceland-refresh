@@ -31,6 +31,13 @@
 # mutter's temporary configuration KWin STORES the mode (~/.config/kwinoutputconfig.json); harmless, the next plug /
 # unplug sets it again. RELIGHT and DISCHARGING_IS_BATTERY are GNOME-path only (both off by default). Neither
 # compositor within 60 s (another desktop): the service ends without an error.
+# 0.28.53-30 E5: SIGUSR1 re-applies the policy at once (the KDE and GNOME backends reset their last power
+# source and run apply()): iceland-pen-refresh sends it 2 s after the pen leaves proximity, which is how the
+# hover rate it forced returns to this daemon's policy without a plug/unplug. No other signal is used.
+# 0.28.53-31 (Q3): AC_HZ=144 in the packaged refresh.conf. The AC rate goes above 120 Hz only when the panel offers
+# the 36 Hz idle sibling of the 144 Hz timing (kernel commit 02b7d282f737; AC_HZ_NEEDS_IDLE_MODE=1) and PEN_144 is
+# not "no"; otherwise AC_HZ_FALLBACK (120) - the -30 rate whose still screen drops to 30 Hz (ac_target()). The
+# thermal cap (below) still wins; iceland-pen-refresh (KDE) still forces 120 Hz while the pen is near.
 # 0.28-41 (optimization scan 25 Oct 2026, item 9): the THERMAL CAP. iceland-thermal publishes a refresh-rate cap in
 # /run/iceland/thermal-refresh-hz (Hz, 0 / missing = none; 90 Hz at gears 8-9, 60 Hz from gear 10, as stock lowers its
 # rate when hot). Both backends apply it, also with ENABLED=0 (a safety limit, not a power preference): the panel never
@@ -38,10 +45,11 @@
 # once on MonitorsChanged; KDE: within 10 s, a kscreen-doctor read every 10 s ONLY while a cap holds), and when the cap
 # goes the panel returns to the power-source rate (ENABLED=1) or to the rate it had before the cap (ENABLED=0). The file
 # is watched with a GFileMonitor (inotify): no polling while it is cool.
-import json, os, shutil, subprocess, sys, time
+import json, os, shutil, signal, subprocess, sys, time
 from gi.repository import Gio, GLib
 
 CAP_FILE = os.environ.get("ICELAND_REFRESH_CAP", "/run/iceland/thermal-refresh-hz")
+DOCTOR = os.environ.get("ICELAND_REFRESH_KSCREEN_DOCTOR", "kscreen-doctor")    # 0.28.53-31: a test stub may stand in
 
 def read_cap(path=None):
     """the thermal refresh-rate cap in Hz (0 = none, also for a missing / unreadable / malformed file)"""
@@ -62,6 +70,36 @@ def pick_rate(rates, target, cap):
         return min(rates, key=lambda r: r[1])[0]
     t = min(target, cap) if cap else target
     return min(ok, key=lambda r: abs(r[1] - t))[0]
+
+def idle_sibling(rates, hz):
+    """0.28.53-31 (Q3): True when the panel offers the idle sibling of the hz timing (hz / 4: 36 Hz for 144 Hz, the
+    mode of kernel commit 02b7d282f737; the DPU's idle refresh may stretch a timing's vertical total at most 4 x)"""
+    return any(abs(float(r) - hz / 4.0) < 1.0 for r in rates)
+
+_ac_note = [None]
+
+def ac_target(c, rates):
+    """0.28.53-31 (Q3): the policy's AC rate. AC_HZ as configured; above 120 Hz (144) only when PEN_144 is not "no"
+    and, with AC_HZ_NEEDS_IDLE_MODE=1 (default), when the panel's rates at its current resolution (rates; None =
+    unknown, then AC_HZ is kept) include the idle sibling (idle_sibling()); otherwise AC_HZ_FALLBACK (120). The reason
+    of a fallback is logged once per change."""
+    def num(k, d):
+        try:
+            return float(c.get(k, d))
+        except (TypeError, ValueError):
+            return float(d)
+    ac, fb = num("AC_HZ", "120"), num("AC_HZ_FALLBACK", "120")
+    note = None
+    if ac > 120.5:
+        if c.get("PEN_144", "unproven").strip() == "no":
+            note = "PEN_144=no in refresh.conf"
+        elif c.get("AC_HZ_NEEDS_IDLE_MODE", "1").strip() == "1" and rates is not None and not idle_sibling(rates, ac):
+            note = "the panel has no %g Hz idle mode of the %g Hz timing (kernel without 02b7d282f737)" % (ac / 4.0, ac)
+    if note != _ac_note[0]:
+        _ac_note[0] = note
+        if note:
+            print("iceland-refresh: AC rate %g Hz -> %g Hz: %s" % (ac, min(ac, fb), note), flush=True)
+    return min(ac, fb) if note else ac
 
 def watch_cap(callback):
     """GFileMonitor on the cap file (it is replaced atomically by iceland-thermal); keep the returned object alive"""
@@ -163,12 +201,26 @@ class Refresh:
         c = conf()
         if c.get("ENABLED", "1") == "1":
             on_battery = self.source(c)[0]
-            target = float(c["BATTERY_HZ"] if on_battery else c["AC_HZ"])
+            target = float(c["BATTERY_HZ"]) if on_battery else ac_target(c, self.builtin_rates())
         else:
             target = self.cap_from
         self.lowered, self.cap_from = False, None
         if target and self.set_target(float(target)):
             print("iceland-refresh: thermal cap gone -> %.0f Hz" % target, flush=True)
+
+    def builtin_rates(self):
+        """0.28.53-31 (Q3): the built-in panel's refresh rates at its current resolution (None when unknown)"""
+        try:
+            monitors = self.dc.call_sync("GetCurrentState", None, 0, -1, None).unpack()[1]
+        except GLib.Error:
+            return None
+        for spec, modes, props in monitors:
+            if props.get("is-builtin"):
+                cur = next((m for m in modes if m[6].get("is-current")), None)
+                if cur is None:
+                    return None
+                return [m[3] for m in modes if m[1] == cur[1] and m[2] == cur[2]]
+        return None
 
     def changed(self):
         rate = builtin_rate(self.dc.call_sync("GetCurrentState", None, 0, -1, None).unpack()[1])
@@ -247,7 +299,7 @@ class Refresh:
             return
         self.cancel_wait()
         self.last_ob = on_battery
-        target = float(c["BATTERY_HZ"] if on_battery else c["AC_HZ"])
+        target = float(c["BATTERY_HZ"]) if on_battery else ac_target(c, self.builtin_rates())
         if self.set_target(target):
             print("iceland-refresh: %s -> %.0f Hz%s%s" % ("battery" if on_battery else "AC", target,
                   " (the battery discharges on a weak USB source)" if on_battery and by_dis else "",
@@ -328,7 +380,7 @@ class KScreenRefresh:
         best = next((r for r in same if r[0] == mid), None)
         if best is None or abs(best[1] - hz) < 0.5:
             return False
-        r = subprocess.run(["kscreen-doctor", "output.%s.mode.%s" % (name, best[0])], capture_output=True, text=True,
+        r = subprocess.run([DOCTOR, "output.%s.mode.%s" % (name, best[0])], capture_output=True, text=True,
                            timeout=30)
         if r.returncode != 0:
             print("iceland-refresh: kscreen-doctor failed: " + r.stderr.strip()[:200], file=sys.stderr, flush=True)
@@ -355,17 +407,21 @@ class KScreenRefresh:
     def release(self):
         """0.28-41: the cap is gone: the power-source rate (ENABLED=1) or the rate before the cap (ENABLED=0)"""
         c = conf()
-        if c.get("ENABLED", "1") == "1":
-            v = self.up.get_cached_property("OnBattery")
-            target = float(c["BATTERY_HZ"] if v is not None and v.unpack() else c["AC_HZ"])
-        else:
-            target = self.cap_from
+        cap_from = self.cap_from
         self.lowered, self.cap_from = False, None
         try:
             p = self.panel()
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             print("iceland-refresh: kscreen-doctor: %s" % e, file=sys.stderr, flush=True)
             return
+        if c.get("ENABLED", "1") == "1":
+            v = self.up.get_cached_property("OnBattery")
+            if v is not None and v.unpack():
+                target = float(c["BATTERY_HZ"])
+            else:      # 0.28.53-31 (Q3): 144 Hz only with the idle sibling / without PEN_144=no
+                target = ac_target(c, [m[3] for m in p[4] if m[1] == p[1] and m[2] == p[2]] if p else None)
+        else:
+            target = cap_from
         if p and target and self.set_mode(p, float(target)):
             print("iceland-refresh: thermal cap gone -> %.0f Hz (KWin, %s)" % (target, p[0]), flush=True)
 
@@ -373,7 +429,7 @@ class KScreenRefresh:
     def panel():
         """the built-in panel from `kscreen-doctor -j`: (name, w, h, hz, [(id, w, h, hz)]) or None. The panel = a
         connected, enabled output named DSI-* / eDP-* (else the first connected one)"""
-        r = subprocess.run(["kscreen-doctor", "-j"], capture_output=True, text=True, timeout=15)
+        r = subprocess.run([DOCTOR, "-j"], capture_output=True, text=True, timeout=15)
         j = json.loads(r.stdout or "{}")
         outs = [o for o in j.get("outputs", []) if o.get("connected", True) and o.get("enabled", True)]
         o = next((o for o in outs if str(o.get("name", "")).startswith(("DSI", "eDP"))), outs[0] if outs else None)
@@ -404,15 +460,16 @@ class KScreenRefresh:
             return
         self.last_ob = on_battery
         name, w, h, hz, modes = p
-        target = float(c["BATTERY_HZ"] if on_battery else c["AC_HZ"])
         same = [(m[0], m[3]) for m in modes if m[1] == w and m[2] == h]
         if not same:
             return
+        # 0.28.53-31 (Q3): AC 144 Hz only with the 36 Hz idle sibling in this resolution's list (else AC_HZ_FALLBACK)
+        target = float(c["BATTERY_HZ"]) if on_battery else ac_target(c, [r[1] for r in same])
         mid = pick_rate(same, target, self.cap)            # 0.28-41: at or below the thermal cap
         best = next(r for r in same if r[0] == mid)
         if abs(best[1] - hz) < 0.5:
             return
-        r = subprocess.run(["kscreen-doctor", "output.%s.mode.%s" % (name, best[0])], capture_output=True, text=True,
+        r = subprocess.run([DOCTOR, "output.%s.mode.%s" % (name, best[0])], capture_output=True, text=True,
                            timeout=30)
         if r.returncode == 0:
             print("iceland-refresh: %s -> %.0f Hz (KWin, %s)%s" % ("battery" if on_battery else "AC", best[1], name,
@@ -451,6 +508,13 @@ def main():
     else:
         r = Refresh()
         r.apply()
+    # 0.28.53-30 E5: iceland-pen-refresh's "pen gone, restore the policy" (see the header): forget the last
+    # power source so apply() runs its battery/AC policy again (each backend's apply() honours ENABLED).
+    def _reapply():
+        r.last_ob = None
+        r.apply()
+        return True
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _reapply)
     GLib.MainLoop().run()
 
 if __name__ == "__main__":

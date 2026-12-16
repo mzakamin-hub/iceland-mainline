@@ -24,6 +24,14 @@ _common() {
     grep -q "^$k=" "$mi" 2>/dev/null || echo "$kv" >> "$mi"
   done
   /usr/bin/iceland-power-profiles apply >/dev/null 2>&1 || :
+  # 0.28.53-30 SD5/E2, new units: enable here too so the -29 -> -30 upgrade (post_upgrade -> _common) gets
+  # them (fstrim.timer is also preset-enabled in 50-iceland.preset; the rotation daemon's off switch is
+  # ENABLED=0 in speaker-rotate.conf). iceland-mcq-pin.service (SD1) is NOT enabled anywhere: off by default.
+  systemctl enable fstrim.timer >/dev/null 2>&1 || :
+  systemctl --global enable iceland-speaker-rotate.service >/dev/null 2>&1 || :
+  # 0.28.53-31 L1: the low-latency PipeWire daemon (user unit, WantedBy=pipewire.service; off: ENABLED=0 in
+  # /etc/iceland/audio-latency.conf)
+  systemctl --global enable iceland-audio-latency.service >/dev/null 2>&1 || :
   if _running; then
     systemctl daemon-reload >/dev/null 2>&1 || :
     udevadm control --reload >/dev/null 2>&1 || :
@@ -49,6 +57,12 @@ post_install() {
     iceland-ssc-resume.service iceland-slot-mark.service >/dev/null 2>&1 || :
   systemctl --global enable iceland-refresh.service iceland-charge-alert.service iceland-charge-alert.path \
     iceland-speaker-default.service >/dev/null 2>&1 || :
+  # 0.28.53-30 SD5/E2 (also in _common, so an -29 -> -30 upgrade enables them too):
+  systemctl enable fstrim.timer >/dev/null 2>&1 || :
+  systemctl --global enable iceland-speaker-rotate.service >/dev/null 2>&1 || :
+  # 0.28.53-31 L1: the low-latency PipeWire daemon (user unit, WantedBy=pipewire.service; off: ENABLED=0 in
+  # /etc/iceland/audio-latency.conf)
+  systemctl --global enable iceland-audio-latency.service >/dev/null 2>&1 || :
   for f in /usr/lib/systemd/system-preset/50-iceland-unused.preset; do
     [ -f "$f" ] || continue
     for u in $(sed -n 's/^disable //p' "$f"); do systemctl preset "$u" >/dev/null 2>&1 || :; done
@@ -70,6 +84,10 @@ pre_remove() {
     iceland-storage-summary.service >/dev/null 2>&1 || :
   systemctl --global disable iceland-refresh.service iceland-charge-alert.service iceland-charge-alert.path \
     iceland-speaker-default.service >/dev/null 2>&1 || :
+  systemctl disable --now iceland-mcq-pin.service >/dev/null 2>&1 || :
+  systemctl disable fstrim.timer >/dev/null 2>&1 || :
+  systemctl --global disable iceland-speaker-rotate.service >/dev/null 2>&1 || :
+  systemctl --global disable iceland-audio-latency.service >/dev/null 2>&1 || :
   /usr/bin/iceland-power-profiles reset >/dev/null 2>&1 || :
   systemctl stop iceland-bypass.service >/dev/null 2>&1; rm -f /run/iceland/bypass-request
 }

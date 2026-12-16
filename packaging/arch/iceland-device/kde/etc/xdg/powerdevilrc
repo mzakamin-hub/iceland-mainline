@@ -18,7 +18,10 @@
 #  - AC and battery: the balanced profile (0.28-52). Without it nothing switched back after a low-battery phase:
 #    a boot at 28 % kept power-saver (CPU max 2.61 / 3.40 GHz instead of 3.63 / 4.40) after charging. A profile
 #    picked by hand lasts until the next charger or battery-level change.
-# The charge limit is NOT set here: UPower owns it (see /usr/share/polkit-1/rules.d/49-iceland-kde-charge-limit.rules).
+# The charge limit is NOT set here: it is the kernel's charge_control thresholds (qcom-battmgr-bat).
+# UPower writes 80/85 when its switch is on; since 0.28.53-30 E8 Plasma's charge-limit setting may also
+# write its end threshold (its helper is no longer refused; only conservation mode stays refused) - see
+# /usr/share/polkit-1/rules.d/49-iceland-kde-charge-limit.rules for which writer wins when.
 [AC][Display]
 DimDisplayWhenIdle=true
 DimDisplayIdleTimeoutSec=240

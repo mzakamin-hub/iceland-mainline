@@ -18,3 +18,7 @@ enable iceland-launchboost.service
 enable iceland-storage-summary.service
 enable iceland-cover-detect.service
 enable iceland-resleep.service
+# 0.28.53-30 SD5: weekly fstrim of the UFS (util-linux's timer; the install script also enables it).
+enable fstrim.timer
+# 0.28.53-30 SD1: iceland-mcq-pin.service is deliberately NOT preset-enabled (optional, off by default;
+# 50-iceland-unused.preset disables it) - enable it by hand when wanted.

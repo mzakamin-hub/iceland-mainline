@@ -1,4 +1,4 @@
 # Sources of iceland-device that are NOT in this repository (archives / images / build products): file, size, sha256.
 # The PKGBUILD's source=() / sha256sums=() pin them.
 common.tar	40960	4b820453d62e0f382ac76876fadeeac25de146734cd9efd353bb050be15532e0
-kde.tar	122880	8402836405227a92186c72b55d96fc42b225bd2cb19c34665b7c78b298ddbc7e
+kde.tar	163840	62fbdb66f699115cebacab24389b64bdc6a66c5e0941dffda670d0593707cb67

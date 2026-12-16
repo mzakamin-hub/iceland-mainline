@@ -26,3 +26,7 @@ disable pcscd.socket
 disable pcscd.service
 # switcheroo-control: switches between two GPUs (hybrid graphics); the tablet has one GPU.
 disable switcheroo-control.service
+# 0.28.53-30 SD1: iceland-mcq-pin.service (optional MCQ IRQ pinning) is off by default; this preset keeps
+# preset-all from enabling it. Enable by hand when wanted: systemctl enable --now iceland-mcq-pin.service
+# (a later hand enable is kept: preset is only applied by preset-all / an explicit preset call).
+disable iceland-mcq-pin.service

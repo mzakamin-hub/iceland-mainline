@@ -1,0 +1,17 @@
+# iceland-device 0.28.53-31 L1: low PipeWire quantum while no microphone of the card is open (the 2048-frame floor of
+# 64-iceland-clock.conf comes back as soon as one opens, on the power-saver profile, and when this stops).
+# User unit, started with PipeWire. Off: ENABLED=0 in /etc/iceland/audio-latency.conf, or
+# systemctl --user disable --now iceland-audio-latency.service
+[Unit]
+Description=OnePlus Pad 4: low audio latency while no microphone is open
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+PartOf=pipewire.service
+
+[Service]
+ExecStart=/usr/libexec/iceland/iceland-audio-latency
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=pipewire.service

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Charge to 100% once
+GenericName=Charge battery to full once
+Comment=Suspend the charge limit until 100%, then restore it
+Exec=/usr/bin/iceland-charge-full once
+Icon=battery-full
+Terminal=false
+Categories=Utility;
+StartupNotify=false

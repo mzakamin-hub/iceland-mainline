@@ -1,0 +1,15 @@
+# iceland-device 0.28.53-30 SD1: optional UFS MCQ IRQ pinning. DISABLED BY DEFAULT on purpose (no preset
+# enables it, 50-iceland-unused.preset disables it): enable deliberately with
+#   systemctl enable --now iceland-mcq-pin.service
+# It runs after irqbalance; iceland-irqbalance-policy bans qcom-mcq-esi so the pins are not moved again.
+[Unit]
+Description=OnePlus Pad 4: pin the UFS MCQ interrupts to single CPUs (optional, off by default)
+After=irqbalance.service systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/iceland/iceland-mcq-pin
+
+[Install]
+WantedBy=multi-user.target

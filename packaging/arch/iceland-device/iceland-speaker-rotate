@@ -1,0 +1,170 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-speaker-rotate (iceland-device 0.28.53-30 E2): swap the built-in speakers' left/right with the
+# screen rotation. The accelerometer orientation comes from iio-sensor-proxy (net.hadess.SensorProxy,
+# AccelerometerOrientation, claimed here like iceland-rotate does); the swap itself is the crossed
+# PipeWire filter-chain sink "effect_input.speakers-rotated" (/usr/share/pipewire/pipewire.conf.d/
+# 65-iceland-speaker-rotate.conf, outputs reversed) in front of the protected "Speakers" sink
+# (effect_input.speakers, 62-iceland-speakers.conf). This daemon only moves WirePlumber's configured
+# default output between the two names (pw-metadata, the call iceland-speaker-default makes):
+#   orientation in SWAP_ORIENTATIONS -> effect_input.speakers-rotated, otherwise -> effect_input.speakers.
+# It never steals the output from the user: a configured default that is neither speaker sink (headphones,
+# Bluetooth, HDMI, ...) - or the plain ALSA sink once the user picked it by hand - is left alone until the
+# next orientation change; a manual pick of "Speakers" within one orientation is likewise honoured until
+# the tablet is turned. Nothing is played by this daemon; streams follow the default as usual.
+# Settings: /etc/iceland/speaker-rotate.conf, then ~/.config/iceland/speaker-rotate.conf (ENABLED=0 turns
+# it off; SWAP_ORIENTATIONS is the comma list from iio-sensor-proxy: normal | left-up | right-up |
+# bottom-up whose two 180-degree-opposite pairs get the swap - the default "right-up,bottom-up" is the
+# pairing to verify with the quiet test tone in TEST-30.md E2, one conf line to correct it).
+# ICELAND_SPEAKER_ROTATE_DRYRUN=1: print the pw-metadata calls instead of running them (tests).
+import os, re, shutil, subprocess, sys, time
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+DRYRUN = os.environ.get("ICELAND_SPEAKER_ROTATE_DRYRUN") == "1"
+NORMAL = "effect_input.speakers"
+ROTATED = "effect_input.speakers-rotated"
+RAW = "alsa_output.platform-sound.HiFi__Speaker__sink"
+OURS = (NORMAL, ROTATED, RAW, "")
+
+
+def log(msg):
+    print("iceland-speaker-rotate: " + msg, flush=True)
+
+
+def conf():
+    c = {"ENABLED": "1", "SWAP_ORIENTATIONS": "right-up,bottom-up",
+         "NORMAL_SINK": NORMAL, "ROTATED_SINK": ROTATED}
+    for p in ("/etc/iceland/speaker-rotate.conf", os.path.expanduser("~/.config/iceland/speaker-rotate.conf")):
+        try:
+            for line in open(p):
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = (x.strip() for x in line.split("=", 1))
+                    c[k] = v.strip('"')
+        except OSError:
+            pass
+    return c
+
+
+def swapped(orientation, c=None):
+    c = c or conf()
+    lst = [s.strip() for s in c.get("SWAP_ORIENTATIONS", "").split(",") if s.strip()]
+    return orientation in lst
+
+
+def configured_sink():
+    """WirePlumber's configured default output sink name from pw-metadata ("" when unset/unreadable)"""
+    if DRYRUN and not shutil.which("pw-metadata"):
+        return ""
+    try:
+        r = subprocess.run(["pw-metadata", "0", "default.configured.audio.sink"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r'"name"\s*:\s*"([^"]+)"', r.stdout or "")
+    return m.group(1) if m else ""
+
+
+def set_sink(name):
+    cmd = ["pw-metadata", "0", "default.configured.audio.sink",
+           '{ "name": "%s" }' % name, "Spa:String:JSON"]
+    if DRYRUN:
+        log("DRYRUN: %s" % " ".join(cmd))
+        return True
+    for _ in range(5):
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if configured_sink() == name:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+class SpeakerRotate:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.sp = Gio.DBusProxy.new_sync(self.bus, 0, None, "net.hadess.SensorProxy",
+                                         "/net/hadess/SensorProxy", "net.hadess.SensorProxy", None)
+        self.sp.connect("g-properties-changed", self.changed)
+        self.sp.connect("notify::g-name-owner", self.owner_changed)
+        self.claimed = False
+        self.orient = None
+        self.warned_meta = False
+
+    def claim(self):
+        try:
+            self.sp.call_sync("ClaimAccelerometer", None, 0, 3000, None)
+        except GLib.Error as e:
+            log("ClaimAccelerometer failed (%s); retry in 5 s" % e.message)
+            return False
+        self.claimed = True
+        o = self.sp.get_cached_property("AccelerometerOrientation")
+        if o:
+            self.apply(o.unpack())
+        return True
+
+    def watch(self):
+        if not self.claimed:
+            self.claim()
+        return True
+
+    def owner_changed(self, proxy, _pspec):
+        self.claimed = False
+        if proxy.get_name_owner():
+            log("sensor proxy (re)started: claiming again")
+            GLib.timeout_add(300, lambda: self.claim() and False)
+
+    def changed(self, proxy, changed, invalidated):
+        if "AccelerometerOrientation" in changed.keys():
+            self.apply(changed["AccelerometerOrientation"])
+
+    def apply(self, orientation):
+        self.orient = orientation
+        c = conf()
+        if c.get("ENABLED", "1") == "0":
+            return
+        target = c.get("ROTATED_SINK", ROTATED) if swapped(orientation, c) else c.get("NORMAL_SINK", NORMAL)
+        ours = (c.get("NORMAL_SINK", NORMAL), c.get("ROTATED_SINK", ROTATED), RAW, "")
+        if not shutil.which("pw-metadata") and not DRYRUN:
+            if not self.warned_meta:
+                log("pw-metadata missing: cannot switch the default output")
+                self.warned_meta = True
+            return
+        cur = configured_sink()
+        if cur == target:
+            return
+        if cur not in ours:
+            log("orientation %s: the user's own output '%s' is kept" % (orientation, cur))
+            return
+        if set_sink(target):
+            log("orientation %s: default output -> %s (swapped: %s)"
+                % (orientation, target, "yes" if target != c.get("NORMAL_SINK", NORMAL) else "no"))
+        else:
+            log("orientation %s: could not set the default output to %s" % (orientation, target))
+
+
+def main():
+    if conf().get("ENABLED", "1") == "0":
+        log("ENABLED=0 in speaker-rotate.conf: exiting")
+        return 0
+    r = SpeakerRotate()
+    GLib.timeout_add_seconds(5, r.watch)
+    r.watch()
+    try:
+        GLib.MainLoop().run()
+    finally:
+        if r.claimed:
+            try:
+                r.sp.call_sync("ReleaseAccelerometer", None, 0, 3000, None)
+            except GLib.Error:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

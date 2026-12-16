@@ -1,0 +1,323 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-audio-latency (iceland-device 0.28.53-31 L1): a low-latency PipeWire profile for the OnePlus Pad 4 while no
+# microphone is open.
+#
+# Why it is a daemon and not a config value: 64-iceland-clock.conf (0.28-50) raises the graph's MINIMUM quantum to
+# 2048 frames (42.7 ms) because the card's capture PCM reports its delay in whole 40 ms periods, and a follower whose
+# delay error exceeds the quantum is hard-resynced (speaker crackle while a microphone is open). That fix is only
+# needed while the capture PCM runs. This user daemon watches the PipeWire graph (pw-dump --monitor) and, while NO
+# capture node of the card runs (node.name alsa_input.* by default: the internal microphones, the headset microphone,
+# and with them the echo canceller and the RNNoise source, which open the raw microphone), lowers the quantum at run
+# time through the "settings" metadata:
+#     pw-metadata -n settings 0 clock.min-quantum LOW_QUANTUM   (and clock.quantum, MODE=quantum)
+# As soon as a capture node runs it deletes exactly the keys it set (only while they still hold its own values), so
+# the configured 2048 floor of 64-iceland-clock.conf is back before the echo canceller's first cycles; the keys are
+# also deleted when the power-saver profile is active (SAVER_RESTORE=1), when ENABLED=0, and when the daemon stops.
+#
+# LOW_QUANTUM (default 480 = 10 ms at 48 kHz): the AudioReach / q6apm PCM (sound/soc/qcom/qdsp6/q6apm-dai.c) has a
+# PERIOD SIZE STEP of 480 frames ("setup 10ms latency to accommodate DSP restrictions"), is a BATCH device, and its
+# hardware pointer moves in whole periods (WR_SHARED_MEM_EP, not push-pull). 480 is the smallest quantum that matches
+# one DSP period; 256 is accepted (the brief's value) but lies below the pointer step, so PipeWire's rate loop sees
+# 480-frame jumps in a 256-frame cycle - rows31.sh L1-sweep measures both and the lowest error-free value is the one
+# to keep. Any value is clamped to 128..2048.
+# Settings: /etc/iceland/audio-latency.conf, then ~/.config/iceland/audio-latency.conf:
+#   ENABLED=1  LOW_QUANTUM=480  MODE=quantum|floor  SAVER_RESTORE=1  MIC_NODES=alsa_input.  CLOSE_DELAY_S=2
+# MODE=quantum sets clock.quantum and clock.min-quantum (every stream runs at LOW_QUANTUM); MODE=floor sets only the
+# floor (streams that ask for a low latency get it, the others PipeWire's default 1024).
+# Off: ENABLED=0 (the keys are removed within 5 s), or systemctl --user disable --now iceland-audio-latency.
+# Tests: ICELAND_AL_PW_DUMP / ICELAND_AL_PW_METADATA (commands), ICELAND_AL_DRYRUN=1 (print, do not call
+# pw-metadata), ICELAND_AL_PROFILE (a power profile name instead of asking power-profiles-daemon), ICELAND_AL_ONCE=1
+# (read one pw-dump document from stdin of the dump command, decide, apply once, exit).
+import json, os, select, signal, subprocess, sys, time
+
+PW_DUMP = os.environ.get("ICELAND_AL_PW_DUMP", "pw-dump")
+PW_METADATA = os.environ.get("ICELAND_AL_PW_METADATA", "pw-metadata")
+DRYRUN = os.environ.get("ICELAND_AL_DRYRUN") == "1"
+KEYS = ("clock.min-quantum", "clock.quantum")
+
+
+def log(msg):
+    print("iceland-audio-latency: " + msg, flush=True)
+
+
+def conf():
+    c = {"ENABLED": "1", "LOW_QUANTUM": "480", "MODE": "quantum", "SAVER_RESTORE": "1", "MIC_NODES": "alsa_input.",
+         "CLOSE_DELAY_S": "2"}
+    for p in ("/etc/iceland/audio-latency.conf", os.path.expanduser("~/.config/iceland/audio-latency.conf")):
+        try:
+            for line in open(p):
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = (x.strip() for x in line.split("=", 1))
+                    c[k] = v.strip('"')
+        except OSError:
+            pass
+    return c
+
+
+def low_quantum(c):
+    try:
+        q = int(c.get("LOW_QUANTUM", "480"))
+    except ValueError:
+        q = 480
+    return max(128, min(2048, q))
+
+
+class Graph:
+    """the nodes and the settings metadata of a pw-dump (--monitor) stream"""
+
+    def __init__(self):
+        self.nodes = {}          # id -> {"name", "class", "state"}
+        self.settings = {}       # key -> value (the "settings" metadata, subject 0)
+        self.settings_id = None
+
+    def update(self, objs):
+        for o in objs if isinstance(objs, list) else []:
+            if not isinstance(o, dict) or "id" not in o:
+                continue
+            oid = o["id"]
+            typ = o.get("type", "")
+            info = o.get("info", {})
+            if info is None and "metadata" not in o:           # removed
+                self.nodes.pop(oid, None)
+                if oid == self.settings_id:
+                    self.settings_id, self.settings = None, {}
+                continue
+            if typ.endswith("Interface:Node") or (oid in self.nodes and not typ):
+                n = self.nodes.setdefault(oid, {"name": "", "class": "", "state": ""})
+                info = info or {}
+                props = info.get("props") or {}
+                if "node.name" in props:
+                    n["name"] = str(props.get("node.name", ""))
+                if "media.class" in props:
+                    n["class"] = str(props.get("media.class", ""))
+                if "state" in info:
+                    n["state"] = str(info.get("state") or "")
+            elif typ.endswith("Interface:Metadata"):
+                props = o.get("props") or (info or {}).get("props") or {}
+                if props.get("metadata.name") == "settings" or oid == self.settings_id:
+                    self.settings_id = oid
+                    md = o.get("metadata")
+                    if isinstance(md, list):
+                        new = {}
+                        for e in md:
+                            if isinstance(e, dict) and e.get("subject", 0) == 0 and "key" in e:
+                                new[str(e["key"])] = e.get("value")
+                        self.settings = new
+
+    def mic_open(self, prefixes):
+        """the names of running capture nodes of the card (Audio/Source* whose node.name starts with a prefix)"""
+        out = []
+        for n in self.nodes.values():
+            if n["class"].startswith("Audio/Source") and n["state"] == "running" and \
+                    any(n["name"].startswith(p) for p in prefixes):
+                out.append(n["name"])
+        return sorted(out)
+
+
+def power_profile():
+    """the active power profile ("power-saver", "balanced", "performance") or "" when unknown"""
+    p = os.environ.get("ICELAND_AL_PROFILE")
+    if p is not None:
+        return p
+    for dest, path, iface in (("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles",
+                               "org.freedesktop.UPower.PowerProfiles"),
+                              ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles")):
+        try:
+            r = subprocess.run(["busctl", "--system", "get-property", dest, path, iface, "ActiveProfile"],
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if r.returncode == 0 and r.stdout.startswith("s "):
+            return r.stdout[2:].strip().strip('"')
+    return ""
+
+
+class Latency:
+    def __init__(self):
+        self.g = Graph()
+        self.applied = {}          # key -> value we set (and believe is in effect)
+        self.want_low_since = None
+        self.profile = ""
+        self.profile_at = 0.0
+        self.last_reason = None
+
+    def meta_set(self, key, val):
+        if DRYRUN:
+            log("DRYRUN: %s -n settings 0 %s %s" % (PW_METADATA, key, val))
+            return True
+        r = subprocess.run([PW_METADATA, "-n", "settings", "0", key, str(val)], capture_output=True, text=True,
+                           timeout=10)
+        return r.returncode == 0
+
+    def meta_del(self, key):
+        if DRYRUN:
+            log("DRYRUN: %s -n settings -d 0 %s" % (PW_METADATA, key))
+            return True
+        r = subprocess.run([PW_METADATA, "-n", "settings", "-d", "0", key], capture_output=True, text=True,
+                           timeout=10)
+        return r.returncode == 0
+
+    def ours(self, key):
+        """the key still holds the value we set (a value someone else set meanwhile is left alone)"""
+        if key not in self.applied:
+            return False
+        cur = self.g.settings.get(key)
+        return cur is None or str(cur) == str(self.applied[key])
+
+    def baseline_seen(self, c):
+        """PipeWire publishes every clock.* setting in the "settings" metadata with its configured value. The values
+        seen first are the baseline (the configured ones: 2048 / 1024 here); a value equal to LOW_QUANTUM at start is
+        taken as our own leftover (a crash) so that it is removed when a microphone opens."""
+        if getattr(self, "baseline", None) is not None or self.g.settings_id is None:
+            return
+        self.baseline = {k: self.g.settings.get(k) for k in KEYS}
+        q = low_quantum(c)
+        for k in KEYS:
+            if str(self.baseline[k]) == str(q):
+                self.applied[k] = q
+                log("%s = %s at start: taken as this daemon's own setting" % (k, q))
+
+    def foreign(self, key, q):
+        """someone else set this key: its value is neither the baseline nor ours"""
+        cur = self.g.settings.get(key)
+        base = (getattr(self, "baseline", None) or {}).get(key)
+        return cur is not None and str(cur) not in (str(base), str(q)) and key not in self.applied
+
+    def restore(self, why):
+        changed = False
+        for k in list(self.applied):
+            if self.ours(k) and self.meta_del(k):
+                changed = True
+            elif not self.ours(k):
+                log("%s was changed by someone else (%s): left as it is" % (k, self.g.settings.get(k)))
+            self.applied.pop(k, None)
+        if changed:
+            log("default quantum restored (%s)" % why)
+
+    def lower(self, c):
+        q = low_quantum(c)
+        keys = KEYS if c.get("MODE", "quantum") == "quantum" else KEYS[:1]
+        done = []
+        for k in keys:
+            if self.applied.get(k) == q:
+                continue
+            if self.foreign(k, q):
+                if getattr(self, "foreign_logged", None) != (k, self.g.settings.get(k)):
+                    self.foreign_logged = (k, self.g.settings.get(k))
+                    log("%s already set by someone else (%s): not touched" % (k, self.g.settings[k]))
+                continue
+            if self.meta_set(k, q):
+                self.applied[k] = q
+                done.append(k)
+        for k in [k for k in self.applied if k not in keys]:      # MODE changed quantum -> floor
+            if self.ours(k):
+                self.meta_del(k)
+            self.applied.pop(k, None)
+        if done:
+            log("low latency: %s = %d (%.1f ms at 48 kHz); no microphone open" % (" + ".join(done), q, q / 48.0))
+
+    def decide(self, now=None):
+        now = time.monotonic() if now is None else now
+        c = conf()
+        if self.g.settings_id is None:
+            return "waiting"                   # nothing is decided before the "settings" metadata is known
+        self.baseline_seen(c)
+        if c.get("ENABLED", "1") != "1":
+            reason = "ENABLED=0"
+        else:
+            mics = self.g.mic_open([p.strip() for p in c.get("MIC_NODES", "alsa_input.").split(",") if p.strip()])
+            if c.get("SAVER_RESTORE", "1") != "1":
+                self.profile = ""
+            elif not mics and now - self.profile_at > 10:          # asked at most every 10 s, never while a mic runs
+                self.profile, self.profile_at = power_profile(), now
+            if mics:
+                reason = "microphone open: " + ", ".join(mics)
+            elif self.profile == "power-saver":
+                reason = "power-saver profile"
+            else:
+                reason = None
+        if reason:
+            self.want_low_since = None
+            if reason != self.last_reason:
+                log("default quantum (%s)" % reason)
+            self.last_reason = reason
+            self.restore(reason)
+            return "default"
+        self.last_reason = None
+        try:
+            delay = max(0.0, float(c.get("CLOSE_DELAY_S", "2")))
+        except ValueError:
+            delay = 2.0
+        if self.want_low_since is None:
+            self.want_low_since = now
+        if now - self.want_low_since >= delay:
+            self.lower(c)
+            return "low"
+        return "pending"
+
+    def run(self):
+        def _term(*_a):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, _term)
+        dec = json.JSONDecoder()
+        once = os.environ.get("ICELAND_AL_ONCE") == "1"
+        cmd = [PW_DUMP] + ([] if once else ["--monitor"]) + ["--no-colors"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        buf = ""
+        fd = p.stdout.fileno()
+        os.set_blocking(fd, False)
+        log("watching the PipeWire graph (%s), low quantum %d, mode %s" % (" ".join(cmd), low_quantum(conf()),
+                                                                           conf().get("MODE", "quantum")))
+        eof = False
+        try:
+            while not eof:
+                r, _, _ = select.select([fd], [], [], 1.0)
+                if r:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        eof = True
+                    buf += chunk.decode("utf-8", "replace")
+                    while True:
+                        s = buf.lstrip()
+                        if not s:
+                            buf = ""
+                            break
+                        try:
+                            obj, end = dec.raw_decode(s)
+                        except ValueError:
+                            buf = s
+                            break
+                        self.g.update(obj)
+                        buf = s[end:]
+                if once:
+                    if eof:
+                        self.want_low_since = -1e9         # one decision, no close delay
+                        print(self.decide())
+                    continue
+                self.decide()
+        finally:
+            if not once:
+                self.restore("stopping")
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        if once:
+            return 0
+        log("pw-dump ended (PipeWire restarted?): exiting for systemd to restart this service")
+        return 1
+
+
+def main():
+    if conf().get("ENABLED", "1") != "1" and os.environ.get("ICELAND_AL_ONCE") != "1":
+        log("ENABLED=0 in audio-latency.conf: the default quantum stays; idling")
+    try:
+        return Latency().run()
+    except (KeyboardInterrupt, SystemExit):
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

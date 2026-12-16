@@ -1,0 +1,252 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-charge-full (iceland-device 0.28.53-30 E8): "charge to full once", then back to the limit.
+# The limit itself is the kernel's (qcom_battmgr, OPLUS variant:
+# /sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold / _start_threshold; end 100 =
+# no limit), written today by UPower (61-iceland-battery.hwdb: 80/85) and, since -30, by PowerDevil's
+# charge-limit setting (49-iceland-kde-charge-limit.rules no longer refuses setthreshold);
+# iceland-battery-guard follows the kernel's thresholds either way, so every writer agrees while its
+# values stand. This tool:
+#   once     snapshot (end, start), write start=0 / end=100 (no limit), and fork a watcher that polls
+#            the capacity and, at 100 % (or "Full"), writes the snapshot back - start first, then end,
+#            the order UPower uses (driver: a start at/above the end is pulled to end-5).
+#   restore  cancel now: stop the watcher and write the snapshot back at once.
+#   status   thresholds now + a pending once (no privilege needed).
+# Privilege: the sysfs writes are root-only, so once/restore re-execute through pkexec
+# (org.iceland.chargefull.set, the active local session; `iceland-charge-full __root ...` is that root
+# entry). State: /run/iceland/charge-full.state. Settings: /etc/iceland/charge-full.conf.
+# Honest limit: UPower reapplies ITS 80/85 at its start when its own switch is on, and a reboot takes
+# the thresholds from the driver (NVMEM/firmware), so a PowerDevil-chosen pair is a within-boot choice
+# unless UPower's switch is off (the Bypass Charging plasmoid's limit switch); `once` itself restores
+# the snapshot it took, whatever wrote it. Tests: ICELAND_CHARGE_BAT, ICELAND_CHARGE_RUN,
+# ICELAND_CHARGE_FULL_DRYRUN=1 prints the writes and forks nothing.
+import json, os, signal, subprocess, sys, time
+
+BAT = os.environ.get("ICELAND_CHARGE_BAT", "/sys/class/power_supply/qcom-battmgr-bat")
+CONF = os.environ.get("ICELAND_CHARGE_FULL_CONF", "/etc/iceland/charge-full.conf")
+RUN = os.environ.get("ICELAND_CHARGE_RUN", "/run/iceland")
+STATE = os.path.join(RUN, "charge-full.state")
+DRYRUN = os.environ.get("ICELAND_CHARGE_FULL_DRYRUN") == "1"
+SELF = "/usr/bin/iceland-charge-full"
+END_F = os.path.join(BAT, "charge_control_end_threshold")
+START_F = os.path.join(BAT, "charge_control_start_threshold")
+
+
+def log(msg):
+    print("iceland-charge-full: " + msg, flush=True)
+
+
+def conf():
+    c = {"ENABLED": "1", "POLL_S": "10", "MAX_H": "12"}
+    try:
+        for line in open(CONF):
+            line = line.split("#", 1)[0].strip()
+            if "=" in line:
+                k, v = (x.strip() for x in line.split("=", 1))
+                c[k] = v.strip('"')
+    except OSError:
+        pass
+    return c
+
+
+def read_int(path):
+    try:
+        return int(open(path).read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def read_text(path):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return ""
+
+
+def write_thr(path, value):
+    if DRYRUN:
+        log("DRYRUN: echo %d > %s" % (value, path))
+        return
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def thresholds():
+    return read_int(START_F), read_int(END_F)
+
+
+def apply_pair(start, end):
+    """start first, then end (the driver's order; UPower writes start first too)"""
+    write_thr(START_F, start)
+    write_thr(END_F, end)
+
+
+def read_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(st):
+    if DRYRUN:
+        log("DRYRUN: state %s" % st)
+        return
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    tmp = STATE + ".new"
+    with open(tmp, "w") as f:
+        json.dump(st, f, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def kill_watcher(st):
+    try:
+        pid = int(st.get("pid", 0))
+    except (TypeError, ValueError):
+        return
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def watcher(token, prev_start, prev_end, deadline_s, poll_s):
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        try:
+            os.dup2(devnull, fd)
+        except OSError:
+            pass
+    while time.monotonic() < deadline_s:
+        time.sleep(max(1, poll_s))
+        if read_state().get("token") != token:
+            return                      # cancelled / restored by hand: do not touch the thresholds
+        cap = read_int(os.path.join(BAT, "capacity"))
+        st = read_text(os.path.join(BAT, "status"))
+        if (cap is not None and cap >= 100) or st == "Full":
+            break
+    else:
+        cap = read_int(os.path.join(BAT, "capacity"))
+        if cap is None or cap < 100:
+            logline = "watcher deadline reached at %s%%: restoring the limit anyway" % cap
+            with open(os.path.join(RUN, "charge-full.log"), "a") as f:
+                f.write(logline + "\n")
+    if read_state().get("token") != token:
+        return
+    try:
+        apply_pair(prev_start, prev_end)
+    except OSError:
+        return
+    st = read_state()
+    st["restored_at"] = int(time.time())
+    try:
+        write_state(st)
+    except OSError:
+        pass
+
+
+def root_once():
+    c = conf()
+    if c.get("ENABLED", "1") == "0":
+        log("ENABLED=0 in %s: refused" % CONF)
+        return 1
+    start, end = thresholds()
+    if end is None:
+        log("no charge_control_end_threshold on %s (kernel without the qcom_battmgr limit?)" % BAT)
+        return 1
+    st = read_state()
+    if st.get("token") and not st.get("restored_at"):
+        log("a charge-to-full-once is already running (status shows it); restore it first")
+        return 1
+    if end >= 100:
+        log("no charge limit is set (end threshold 100): nothing to do")
+        return 0
+    prev_start = start if start is not None else 0
+    try:
+        poll_s = max(1, int(c.get("POLL_S", "10")))
+        max_s = max(60, int(float(c.get("MAX_H", "12")) * 3600))
+    except ValueError:
+        poll_s, max_s = 10, 12 * 3600
+    apply_pair(0, 100)
+    if DRYRUN:
+        log("DRYRUN: would watch for 100%% and restore start=%d end=%d" % (prev_start, end))
+        return 0
+    token = "%d-%d" % (int(time.time()), os.getpid())
+    pid = os.fork()
+    if pid == 0:
+        watcher(token, prev_start, end, time.monotonic() + max_s, poll_s)
+        os._exit(0)
+    write_state({"token": token, "pid": pid, "prev_start": prev_start, "prev_end": end,
+                 "started_at": int(time.time()), "deadline_at": int(time.time()) + max_s})
+    log("charging to full once (limit %d/%d suspended); the limit returns at 100%%" % (prev_start, end))
+    log("cancel any time with: iceland-charge-full restore")
+    return 0
+
+
+def root_restore():
+    st = read_state()
+    if not st.get("token"):
+        log("no charge-to-full-once state: nothing to restore")
+        return 0
+    kill_watcher(st)
+    apply_pair(int(st.get("prev_start", 0)), int(st.get("prev_end", 100)))
+    st["restored_at"] = int(time.time())
+    write_state(st)
+    log("limit restored: start=%s end=%s" % (st.get("prev_start"), st.get("prev_end")))
+    return 0
+
+
+def status():
+    start, end = thresholds()
+    if end is None:
+        print("charge limit: no charge_control thresholds on %s" % BAT)
+        return 1
+    print("charge limit: start=%s end=%s (%s)" % (start, end, "off (100)" if end >= 100 else "on"))
+    st = read_state()
+    if st.get("token") and not st.get("restored_at"):
+        print("charge to full once: running since %s, will restore start=%s end=%s at 100%%"
+              % (st.get("started_at"), st.get("prev_start"), st.get("prev_end")))
+    elif st.get("restored_at"):
+        print("charge to full once: done (restored at %s)" % st.get("restored_at"))
+    else:
+        print("charge to full once: not running")
+    cap = read_int(os.path.join(BAT, "capacity"))
+    if cap is not None:
+        print("battery: %d%% %s" % (cap, read_text(os.path.join(BAT, "status"))))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__ or "usage: iceland-charge-full once|restore|status")
+        return 0 if argv else 2
+    root = argv[0] == "__root"
+    args = argv[1:] if root else argv
+    if not args:
+        print("usage: iceland-charge-full once|restore|status", file=sys.stderr)
+        return 2
+    cmd = args[0]
+    if cmd == "status":
+        return status()
+    if cmd not in ("once", "restore"):
+        print("usage: iceland-charge-full once|restore|status", file=sys.stderr)
+        return 2
+    if not root and os.geteuid() != 0 and not DRYRUN:
+        try:
+            return subprocess.call(["/usr/bin/pkexec", "--disable-environment", SELF, "__root", cmd])
+        except OSError as e:
+            log("pkexec failed (%s): run as root or install polkit" % e)
+            return 1
+    return root_once() if cmd == "once" else root_restore()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

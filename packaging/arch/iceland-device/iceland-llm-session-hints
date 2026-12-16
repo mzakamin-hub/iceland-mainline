@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-llm-session-hints (iceland-device 0.28.53-30 SD4): the performance hints an LLM job wants while
+# it runs (report 7l SD4): UFS clock floor = its ceiling (no scale-down to G1/G2 between weight-streaming
+# bursts, the storage-after.sh "ufsmax" knob) and CPU frequency floors (its "cpufloor": policy0 gold
+# 2534.4 MHz / policy6 prime 2131.2 MHz, which the CPUCP memlat map turns into a DDR/LLCC floor).
+#   iceland-llm-session-hints start   save the current values once, then write the floors
+#   iceland-llm-session-hints stop    write the saved values back (no-op without a save)
+# Best-effort by design: a missing/unwritable knob is logged and skipped, the exit code stays 0 (a hint
+# must never fail the LLM unit that drops this in). Run as root (the system-service drop-in does).
+# Tests: ICELAND_LLM_UFS_MIN, ICELAND_LLM_UFS_MAX, ICELAND_LLM_POLICY0_MIN,
+# ICELAND_LLM_POLICY6_MIN, ICELAND_LLM_SAVE override the sysfs paths / save file.
+set -u
+UFS_MIN=${ICELAND_LLM_UFS_MIN:-/sys/class/devfreq/1d84000.ufs/min_freq}
+UFS_MAX=${ICELAND_LLM_UFS_MAX:-/sys/class/devfreq/1d84000.ufs/max_freq}
+P0=${ICELAND_LLM_POLICY0_MIN:-/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq}
+P6=${ICELAND_LLM_POLICY6_MIN:-/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq}
+SAVE=${ICELAND_LLM_SAVE:-/run/iceland/llm-session.save}
+
+plain() { sed -n 's/.*\[\(.*\)\].*/\1/p;t;p' "$1" 2>/dev/null | head -1; }
+
+setk() { # file value: remember the old value once, then write
+	f=$1; v=$2
+	[ -w "$f" ] || { echo "iceland-llm-session-hints: skip (not writable): $f" >&2; return 0; }
+	grep -q "^$f " "$SAVE" 2>/dev/null || printf '%s %s\n' "$f" "$(plain "$f")" >> "$SAVE"
+	echo "$v" > "$f" && echo "iceland-llm-session-hints: $f = $v"
+}
+
+case "${1:-}" in
+start)
+	mkdir -p "$(dirname "$SAVE")" 2>/dev/null || true
+	: >> "$SAVE" 2>/dev/null || { echo "iceland-llm-session-hints: save file $SAVE not writable" >&2; exit 0; }
+	if [ -r "$UFS_MAX" ]; then setk "$UFS_MIN" "$(plain "$UFS_MAX")"; fi
+	setk "$P0" 2534400
+	setk "$P6" 2131200
+	;;
+stop)
+	if [ -s "$SAVE" ]; then
+		tac "$SAVE" | while read -r f v; do
+			[ -n "$v" ] && [ -w "$f" ] && echo "$v" > "$f" 2>/dev/null &&
+				echo "iceland-llm-session-hints: restored $f = $v"
+		done
+		rm -f "$SAVE"
+	else
+		echo "iceland-llm-session-hints: no save file (nothing was started): nothing to restore"
+	fi
+	;;
+*)
+	echo "usage: iceland-llm-session-hints start|stop" >&2
+	exit 2
+	;;
+esac
+exit 0

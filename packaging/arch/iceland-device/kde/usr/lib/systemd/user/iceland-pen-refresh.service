@@ -1,0 +1,16 @@
+# iceland-device-kde 0.28.53-30 E5: hold the hover refresh rate (default 120 Hz) while the pen is in
+# proximity (BTN_TOOL_PEN), restore the iceland-refresh policy 2 s after it leaves. User unit; enabled
+# --global by iceland-device-kde.install. Off: ENABLED=0 in /etc/iceland/pen-refresh.conf (or the user
+# copy), or systemctl --user disable iceland-pen-refresh.service.
+[Unit]
+Description=OnePlus Pad 4 (Plasma): hold 120 Hz while the pen hovers
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/libexec/iceland/iceland-pen-refresh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

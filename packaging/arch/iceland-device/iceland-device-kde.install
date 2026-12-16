@@ -11,6 +11,9 @@ post_install() {
   # 0.28.53-29: the login screen's idle helper (dim / panel off / suspend on battery; idle while a user session runs);
   # (re)started at once on a running system
   systemctl enable iceland-greeter-idle.service >/dev/null 2>&1 || :
+  # 0.28.53-30 E5: hold 120 Hz while the pen hovers (per-account user service; off switch is ENABLED=0 in
+  # /etc/iceland/pen-refresh.conf). The Torch / Charge-to-100% launchers need no enabling.
+  systemctl --global enable iceland-pen-refresh.service >/dev/null 2>&1 || :
   if [ -d /run/systemd/system ] && ! systemd-detect-virt --quiet --chroot 2>/dev/null; then
     systemctl daemon-reload >/dev/null 2>&1 || :
     systemctl restart iceland-greeter-idle.service >/dev/null 2>&1 || :
@@ -24,6 +27,7 @@ pre_remove() {
   systemctl --global disable iceland-kde-defaults.service >/dev/null 2>&1 || :
   systemctl disable iceland-kde-brightness-curve.service >/dev/null 2>&1 || :
   systemctl disable --now iceland-greeter-idle.service >/dev/null 2>&1 || :
+  systemctl --global disable iceland-pen-refresh.service >/dev/null 2>&1 || :
   /usr/libexec/iceland/iceland-kde-discover remove >/dev/null 2>&1 || :
   /usr/libexec/iceland/iceland-greeter-nonet remove >/dev/null 2>&1 || :
 }

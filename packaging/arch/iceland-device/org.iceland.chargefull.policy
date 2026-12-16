@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- iceland-device 0.28.53-30 E8: the charge-to-full-once helper's fixed entry point (iceland-charge-full
+     __root once|restore writes the battery's charge_control thresholds and restores the snapshot after).
+     Like org.iceland.bypass.set, the user at the tablet may use it without a password prompt. -->
+<policyconfig>
+  <vendor>iceland-device</vendor>
+  <action id="org.iceland.chargefull.set">
+    <description>Charge to full once (then back to the charge limit)</description>
+    <message>Authentication is required to suspend the charge limit once</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/iceland-charge-full</annotate>
+  </action>
+</policyconfig>

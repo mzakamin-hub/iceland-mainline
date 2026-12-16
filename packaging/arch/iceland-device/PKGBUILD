@@ -182,7 +182,33 @@ pkgver=0.28.53
 # inhibitors on idle stop it; the greeter starts at the user's brightness and a shutdown from the greeter leaves the
 # user's level for systemd-backlight (it saved 4095 of 4095: 3.5 h at 10.5-12 W). (3) iceland-cover-detect GATE=yes
 # by default (chain B: screen off 4441 -> 426 mW); GATE=no in cover-detect.conf = -28. No charging-limit change.
-pkgrel=29
+# pkgrel 30 (13 Dec 2026): iceland-mode-publish also publishes SW_TABLET_MODE on a
+# uinput device (TABLET_MODE_SWITCH in /etc/iceland/mode-publish.conf; BT keyboard cover = 0, none = 1);
+# the speakers swap left/right in the flipped orientations (iceland-speaker-rotate user service + the crossed
+# filter-chain sink 65-iceland-speaker-rotate.conf; off: ENABLED=0 in /etc/iceland/speaker-rotate.conf);
+# torch toggle (iceland-torch + KDE launcher; DT 500 mA cap, 5 min auto-off; polkit org.iceland.torch.set);
+# 120 Hz held while the pen hovers (iceland-pen-refresh in -kde; policy restored 2 s after it leaves via
+# iceland-refresh's new SIGUSR1 re-apply); the KDE charge limit unlocked (49-iceland-kde-charge-limit.rules
+# now refuses only conservation mode; the kernel's charge_control_* are the shared sysfs pair) plus
+# iceland-charge-full "charge to 100% once" (snapshot, watch, restore; KDE launcher). optional MCQ IRQ
+# pinning (iceland-mcq-pin.service, DISABLED by default + irqbalance ban on qcom-mcq-esi); SD2 dirty_bytes
+# 256 MiB / background 64 MiB (61-iceland-vm-dirty.conf); an @llm subvolume recipe script (dry-run default,
+# iceland-llm-subvolume); LLM-session hints (iceland-llm-session-hints + llm-session.service/drop-in);
+# fstrim.timer enabled (preset + install).
+# pkgrel 31 (14 Dec 2026): low-latency PipeWire while no microphone is open (iceland-audio-latency
+# user service: clock.quantum / min-quantum 480 through the settings metadata, the 2048 floor back when a capture
+# node runs, on power-saver and at stop; /etc/iceland/audio-latency.conf); opt-in stereo widening profile
+# 'iceland-audio-profile wide' (mid/side k=1.4 by attenuation, worst-case 0 dB, before the compressor / limiter);
+# "Internal microphones (voice processing + RNNoise)" (61-iceland-mic-rnnoise.conf, after the echo canceller and
+# the 14 dB stage, priority 1900 < 2000: not the default; optdepends noise-suppression-for-voice, ALARM extra);
+# AC_HZ=144 on the charger in refresh.conf, only with the kernel's 36 Hz idle sibling mode (else 120), PEN_144
+# guard (pen-refresh holds 120 Hz 30 s after the pen; PEN_144=no caps the AC rate at 120), iceland-thermal caps
+# 120 Hz at gears 6-7.
+# pkgrel 32 (15 Dec 2026): audio becoming
+# noisy - wired headphones unplugged (a route change on the tablet's card, the sink stays) mute the app playback
+# streams for 1.5 s and pause the MPRIS players (WirePlumber script iceland/noisy.lua + 66-iceland-noisy.conf;
+# off: wpctl settings iceland.noisy false); BT / USB sinks keep WirePlumber's own mpris-pause (linking.pause-playback).
+pkgrel=32
 pkgdesc='OnePlus Pad 4 (iceland) device settings for Arch Linux ARM / Omarchy (port of iceland-device 0.28-53)'
 arch=(any)
 url='https://github.com/mzakamin-hub/iceland-mainline'
@@ -333,13 +359,37 @@ source=("audioreach-topology::git+https://github.com/linux-msm/audioreach-topolo
         common.tar
         kde.tar
         'iceland-backup'
-        'backup.conf')
+        'backup.conf'
+        'mode-publish.conf'
+        'iceland-speaker-rotate'
+        'iceland-speaker-rotate.service'
+        'speaker-rotate.conf'
+        '65-iceland-speaker-rotate.conf'
+        'iceland-torch'
+        'torch.conf'
+        'org.iceland.torch.policy'
+        'iceland-charge-full'
+        'charge-full.conf'
+        'org.iceland.chargefull.policy'
+        'iceland-mcq-pin'
+        'iceland-mcq-pin.service'
+        '61-iceland-vm-dirty.conf'
+        'iceland-llm-subvolume'
+        'iceland-llm-session-hints'
+        'llm-session.service'
+        '10-iceland-llm.conf'
+        'iceland-audio-latency'
+        'iceland-audio-latency.service'
+        'audio-latency.conf'
+        '61-iceland-mic-rnnoise.conf'
+        '66-iceland-noisy.conf'
+        'iceland-noisy.lua')
 noextract=(common.tar kde.tar)
 sha256sums=('SKIP'
             'c8b1dfe7045ed4085cf2ef095cda9bce7fc7a6c45967acba09b21e09be71cbc0'
             '596d4bbe6fdb84b969f131d5c3e7ca1d9f55440750a7f0834fb5194ec3599203'
-            'a9347a4241ffaeb74a68aca97e0a29ff3846434e24a9ccf639889f14ba89974d'
-            '86760e8699833ff9a9f9d51a2686d05b9037dd8434fd99c6d30eb752ad9010c7'
+            '221a68d27f569f32cd73000c57747d2c666e7662a3f8f801d6850c2dde5c8375'
+            'ad2e0228af25aebc67a44495a57ad4f093c3e6efe529d9afc7fa460b58af755a'
             'd1a7d394445338a4df51ccb0580decfab6a100e96a9727f7be6727912903d7a1'
             'dfae46ebdac11fb5984b1318be01f93629d0388224ba03b5387a2caf128c771c'
             '266aea2bb32714d8acbe20472ca06244e4d9a3c311f3d3d9d4d0e10f56e2c55c'
@@ -380,7 +430,7 @@ sha256sums=('SKIP'
             '57e522b00d8cd0ecc564035e005873115fc21978ccc282dafe3619bb59d3294e'
             '846fa97cda5a4cb94361815d4a8fc9efdd150ff5f8f09f29b93ff5ab76c7174f'
             '5d042230102ced01e4f6439e2b7891fafc3a18742085848d6ae9893c61d54a06'
-            '9ebe4da887f066f54b4490a98e31d641ed9ea33a272d4e87798b48bca454a90a'
+            '500f6893b2a34c5ea0bfd8849a18f7f60c0dba70717186f4a8761750bdb70390'
             '276fa4d384ca83e7eb00eedbf9eab4d75a9bd1fa16f2deda6fd018cc79da3492'
             '7ac6e3c9dcbd17dccd24b1a1e8decf7edf343648ce6bda92917f6f0b526b9bbd'
             '4c29c70e97d3bccc2461ee9d955b527c88906d3dca44cdbf0312adb1aa3093e2'
@@ -408,7 +458,7 @@ sha256sums=('SKIP'
             'b813b5e08a106fd854e6fb4701735fd3a82be85cb05f2acaf0b05041166f3ff5'
             'f1642afa8367a02390804aa0cde9caf9d2297a1e1f817b3337e9f555b5b4fc6e'
             'b70e07dbcce199e89508a9f5298ac9207241f8195bd2ecd8a2e592db7e166c10'
-            '99ccd94e2e5ada0af961ebd643527d139c873435af1fb29edc043912b08ebbd7'
+            'ad86d016f797f863b34e49fb35fe74d982cdae1a05a32b22f9d1591cafaa671c'
             '843df0fa2ae8d4b238590e4e9e5e619a13ad8846779727f0ade88bf3b9d8f3e0'
             'debb20f1f85a7c0581e3f1de25f252e17c5575a7d9b98a62ebdcfefb334f6e56'
             'b5745410b50448ba1aa36636f3c16d61de80c9f9cdfd0f713aa61db989ae55ce'
@@ -420,7 +470,7 @@ sha256sums=('SKIP'
             '6e3923093942d36c6a92f3af89dff0fa5f5a6ccb0af391d302d35563b0751dd0'
             '3a6cc8f6affd063ae6a0af3ccc20eff990c990c37395001c6b59b0b18a76dbce'
             '326a5a654380d2d88ba2399d88ff5fa0e10c75d86c3cdd5829c4e85e377ae89a'
-            'c31eecdcb4647af378d9aca749e35f4828bb1a09b97fa8b0e23831a81d0fba5e'
+            '901149708749059bfaa1e6957e647c5b151b5f3cbaa2f965e3bf4c796bfc1b51'
             '3515746bcfb1f8a048d3e29b16cc36592ba303b8eec41a2681301f66cf2ce3ca'
             '53c0b6a7ba8076847bd0dd0a4ba7701e88f9915d2d937a8a3ab0a10e7f457e79'
             '65f33fd2f775334ece5e11411a8382b85c115510832e8f6be2405ff8e6abc8de'
@@ -439,7 +489,7 @@ sha256sums=('SKIP'
             '50ef1491a437f3e70ca53196713953f12b2cb1e56a8d76902f3cff9803ef81c5'
             'f396f5074d807cf3162aec0262ceb95683e9bcda77cc9bac1977a50ba19ac52a'
             '09e0b2eea68f19f39f014b6d18c3eb9fa0209cef785e33fcbb3387e44a90d409'
-            'fe239e208e53fd8e1e284bacefd212516341d492077f4593a14be7543131cdb8'
+            'f3ae183b35a33421d5995b2132adec25e7f95efc83a54dc80585fe6badb29283'
             '5ef984783c9700be19aba7f040b03a3e764a0389a678e07ee3ae615c0c367b9c'
             '2436df51d4f20716be4a415f1bf168069e55acd15d69a58e4332bec76f75ff0f'
             '5e4c00916cafbec6a48d5a23daa0555d716a2a1116b40ef11c8fb8a93dde2ad9'
@@ -460,12 +510,12 @@ sha256sums=('SKIP'
             'bf2420bcb98a3d67e3c785fc263e01979442788f2724fbd3a6b64e44a1d69f1a'
             'f7cd28b44a1bc05b4a44acbe489fca940b7cc86c6102248dae3910b1e61e4905'
             '69c08cb48e6157d47803f38b777377aa82f0e117bee37094e249ccb1780deaef'
-            '45039dad6897aea71659b19ef6281fe2629f3a34d7ac515d0e32894a27c0404f'
+            '3eb65775fc5e08b08b2e73c2c24499ea56fa5321a4d2c965856f2e0b3009036f'
             '111501833a8c577370484e81551bb8014e7dd9e4daa9fd73ef4796b947f44b62'
             '94dd2548e0d4a093a011272ef299f0bb05835894ac902ea69cda0730ad36a6e4'
             '510554c47e4e370a49262a5889f82473da1d5bd0bf1faecbd506e642c5d2a3a1'
             'b4e6fc328ea5bde5e981d4ec8be132cd231069e1206370f57b9f543ac2508f58'
-            'c312906335fcfae854f0f1dfd3dca3c2af48635bb485695d8d8ac939cf8f2e0c'
+            '541cc76c34f80d624edd2df672a5d212d63fd2ce258e48bfd0cc2a26d0031233'
             '7476e05a0dd26a7780005e5a6f60919a00586828203f375d9a5b803590b7d428'
             'e9d703371da42501f6391dbe8b5cb9b2b1dd81adc5d6a87742559117641ff41a'
             'SKIP'
@@ -479,7 +529,31 @@ sha256sums=('SKIP'
             'SKIP'
             'SKIP'
             '2fa42516a9aec85f236878faf8d0d95dfa6592e8bb01d15a80952699b1a89944'
-            '45c15b5ff88c1f11425da05a4b2ec7d46053a7a9696d20eff5d6c78e04ede4db')
+            '45c15b5ff88c1f11425da05a4b2ec7d46053a7a9696d20eff5d6c78e04ede4db'
+            '8b4226a5a1dc4bc97bd3ff31728a0e9e36e8678ddab14faf62ea831885988695'
+            '20419b1f0772fed642f1be901d3ba12b943a9a927916abadd5c8da35e81546ef'
+            '735da628293c5d41ed3a498290f4e0753930109e98a8c6f457d5280fbecdc710'
+            'd909a1e0532e26154c2f74c9843e330f3b220e272ef38d21f9a0e9001d0ff01b'
+            'aa55484dfedc92c7bdcc49289e8b75e54c9869b396fa62193ec833f64e3edb26'
+            'c98d4596f6f0d656b5a61ccfa2f84ec78d4d558c28e24ee7e17ba9aa4b6e53eb'
+            'bcf9ae622f1deba29c63ce23f67ee9386427d238710a66b3797a4f317bff8795'
+            'f0447e0901532bf9c644c73a0433a001d2bfc045146affb92d900168a524684f'
+            'c70d927ae4739de037222b30e5ce19842e3aa557157f734cd4e35777bb6c7fe9'
+            'f1d42046960656b91fd370b45fe8b176b12261a644cc469d91ab6ecc9dc34881'
+            'aa075739f867044477995e879509452c2f1c93da4f7535e1ef49fe904f6b98d6'
+            '0db318ce26b9198d653f8450fb20436d0dc983fc216217008d109978458ce11c'
+            'f206046a0ad57c3c761c4131f45dc74d670ef223b192c6b68ea3fb51bfa6c20f'
+            'e8c5223cdaa737fac1104ad7b5b826684b3bdd5d775440a18d5e998ee99acd70'
+            '0118142b856fddbc677eb524d022d51b6936d63b926aba789355127ec18a7aa4'
+            '03951b5930b2ecfaf3963a1b52100b1d9a2ff922149053181777fbd00a993dcb'
+            'd294aae203b0f25999eaa10aef7bf3b18613fd5920a3f91702192f24a1a0199f'
+            'ff935faf9fc2b28b7141e512b8dbf8b0e52f17a47a01f2411784ebd9e20e4222'
+            '7e5bd92913ba64225c0032e39ac6b902c5feec266c420117de1b1334ebdd3a87'
+            '54e10a2f721a1aaa64a16e73b466686149920ccc6599d5085fa7ddc32ef92075'
+            '8d914dda3692f9e92a9e53f815230d6c7c88b7679f3a6c56e2c986b997ad99df'
+            'e7d969e7ab8ba4b745cdd68182182c335a4adf0f4eb06f4ee314e493a92ba77c'
+            '5ee2f2d791a7883f5f73cd2c37a933c28db81d371717beb03d88cf5124149131'
+            'e998f69c2798663082c093b96df8cd072ab60dff7d54d277869c86f2b857075a')
 
 prepare() {
   # audio overlay and tuned profiles travel as directories next to the PKGBUILD
@@ -520,15 +594,19 @@ build() {
 }
 
 package_iceland-device() {
-  depends=(linux-iceland 'iceland-firmware>=11.A.38.6' iceland-coexist bluez python python-gobject polkit iw ethtool
+  depends=('iceland-firmware>=11.A.38.6' iceland-coexist bluez python python-gobject polkit iw ethtool
            qbootctl iproute2 alsa-utils alsa-ucm-conf iceland-ppd hexagonrpc libssc iio-sensor-proxy-iceland
            upower-iceland libcamera-ipa pipewire-libcamera 'wireplumber>=0.5.18' swh-plugins pipewire fuse3
            btrfs-progs util-linux device-mapper dracut nbd busybox irqbalance zram-generator chrony
            networkmanager diffutils
            # pkgrel 20: the nftables ruleset / drop-in moved here from -hypr (DroidLoom egress, the VM app NAT)
            nftables)
-  optdepends=('iceland-device-kde: the KDE Plasma session parts')
+  optdepends=('iceland-device-kde: the KDE Plasma session parts'
+              'linux-iceland: a kernel package (any linux-iceland or linux-iceland-qXX)'
+              'noise-suppression-for-voice: the RNNoise microphone source of 61-iceland-mic-rnnoise.conf (pkgrel 31)')
   backup=(etc/iceland/boot.conf etc/iceland/battery-guard.conf etc/iceland/thermal.conf etc/iceland/refresh.conf etc/iceland/launchboost.conf etc/iceland/cover-detect.conf etc/iceland/snapshot.conf etc/iceland/backup.conf
+          etc/iceland/mode-publish.conf etc/iceland/speaker-rotate.conf etc/iceland/torch.conf etc/iceland/charge-full.conf
+          etc/iceland/audio-latency.conf
           etc/NetworkManager/conf.d/zz-iceland-wifi-powersave.conf etc/dbus-1/system.d/iceland-logind-unlock.conf)
   install=iceland-device.install
   cd "$srcdir"
@@ -681,6 +759,9 @@ package_iceland-device() {
   install -Dm0644 "$srcdir/64-iceland-clock.conf" "$pkgdir"/usr/share/pipewire/pipewire.conf.d/64-iceland-clock.conf
   install -Dm0644 "$srcdir/64-iceland-clocks.conf" "$pkgdir"/usr/share/wireplumber/wireplumber.conf.d/64-iceland-clocks.conf
   install -Dm0644 "$srcdir/52-iceland-compress.conf" "$pkgdir"/usr/share/wireplumber/wireplumber.conf.d/52-iceland-compress.conf
+# 0.28.53-32: audio becoming noisy (wired headphones unplugged -> mute 1.5 s + pause the MPRIS players)
+  install -Dm0644 "$srcdir/66-iceland-noisy.conf" "$pkgdir"/usr/share/wireplumber/wireplumber.conf.d/66-iceland-noisy.conf
+  install -Dm0644 "$srcdir/iceland-noisy.lua" "$pkgdir"/usr/share/wireplumber/scripts/iceland/noisy.lua
   install -Dm0644 "$srcdir/LICENSE.BSD-3-Clause.ubuntu-iceland" "$pkgdir"/usr/share/licenses/iceland-device/LICENSE.BSD-3-Clause.ubuntu-iceland
 # 0.28-50: the project's RPM signing key (iceland-local.repo gpgkey=)
   install -Dm0755 "$srcdir/iceland-speaker-default" "$pkgdir"/usr/libexec/iceland/iceland-speaker-default
@@ -715,6 +796,31 @@ package_iceland-device() {
 # 0.28-48: Discover's launcher with --backends packagekit-backend, written by iceland-kde-discover (rpm triggers)
   install -d "$pkgdir"/usr/bin && ln -s ../libexec/iceland/iceland-dmmap "$pkgdir"/usr/bin/iceland-dmmap
   # Fedora-only directories the spec creates that make no sense here are not created
+  # pkgrel 30 E1/E2/E3/E8/SD1-SD5 (see the pkgrel 30 note; E5's daemon/service live in kde.tar):
+  install -Dm0644 "$srcdir/mode-publish.conf" "$pkgdir"/etc/iceland/mode-publish.conf
+  install -Dm0755 "$srcdir/iceland-speaker-rotate" "$pkgdir"/usr/libexec/iceland/iceland-speaker-rotate
+  install -Dm0644 "$srcdir/iceland-speaker-rotate.service" "$pkgdir"/usr/lib/systemd/user/iceland-speaker-rotate.service
+  install -Dm0644 "$srcdir/speaker-rotate.conf" "$pkgdir"/etc/iceland/speaker-rotate.conf
+  install -Dm0644 "$srcdir/65-iceland-speaker-rotate.conf" "$pkgdir"/usr/share/pipewire/pipewire.conf.d/65-iceland-speaker-rotate.conf
+  install -Dm0755 "$srcdir/iceland-torch" "$pkgdir"/usr/bin/iceland-torch
+  install -Dm0644 "$srcdir/torch.conf" "$pkgdir"/etc/iceland/torch.conf
+  install -Dm0644 "$srcdir/org.iceland.torch.policy" "$pkgdir"/usr/share/polkit-1/actions/org.iceland.torch.policy
+  install -Dm0755 "$srcdir/iceland-charge-full" "$pkgdir"/usr/bin/iceland-charge-full
+  install -Dm0644 "$srcdir/charge-full.conf" "$pkgdir"/etc/iceland/charge-full.conf
+  install -Dm0644 "$srcdir/org.iceland.chargefull.policy" "$pkgdir"/usr/share/polkit-1/actions/org.iceland.chargefull.policy
+  install -Dm0755 "$srcdir/iceland-mcq-pin" "$pkgdir"/usr/libexec/iceland/iceland-mcq-pin
+  install -Dm0644 "$srcdir/iceland-mcq-pin.service" "$pkgdir"/usr/lib/systemd/system/iceland-mcq-pin.service
+  install -Dm0644 "$srcdir/61-iceland-vm-dirty.conf" "$pkgdir"/usr/lib/sysctl.d/61-iceland-vm-dirty.conf
+  install -Dm0755 "$srcdir/iceland-llm-subvolume" "$pkgdir"/usr/libexec/iceland/iceland-llm-subvolume
+  install -Dm0755 "$srcdir/iceland-llm-session-hints" "$pkgdir"/usr/libexec/iceland/iceland-llm-session-hints
+  install -Dm0644 "$srcdir/llm-session.service" "$pkgdir"/usr/lib/systemd/system/llm-session.service
+  install -Dm0644 "$srcdir/10-iceland-llm.conf" "$pkgdir"/usr/lib/systemd/system/llm-session.service.d/10-iceland-llm.conf
+  # pkgrel 31 L1 / N1 (see the pkgrel 31 note; W1 is in iceland-audio-profile, H1 in refresh.conf / iceland-refresh /
+  # iceland-thermal / kde.tar's iceland-pen-refresh):
+  install -Dm0755 "$srcdir/iceland-audio-latency" "$pkgdir"/usr/libexec/iceland/iceland-audio-latency
+  install -Dm0644 "$srcdir/iceland-audio-latency.service" "$pkgdir"/usr/lib/systemd/user/iceland-audio-latency.service
+  install -Dm0644 "$srcdir/audio-latency.conf" "$pkgdir"/etc/iceland/audio-latency.conf
+  install -Dm0644 "$srcdir/61-iceland-mic-rnnoise.conf" "$pkgdir"/usr/share/pipewire/pipewire.conf.d/61-iceland-mic-rnnoise.conf
   # pkgrel 20: the generic parts that were in -hypr (see the pkgrel 20 note)
   bsdtar -xf "$srcdir/common.tar" -C "$pkgdir"
 }
@@ -737,7 +843,7 @@ Plasma login screen, plasma-keyboard)'
               'packagekit-qt6: the PackageKit backend of Discover'
               'gnome-keyring: iceland-secrets-migrate (copies its login keyring into KWallet)')
   backup=(etc/xdg/powerdevilrc etc/xdg/kwalletrc etc/xdg/kwinrc etc/plasmalogin.conf.d/30-iceland.conf
-          etc/iceland/greeter-idle.conf)
+          etc/iceland/greeter-idle.conf etc/iceland/pen-refresh.conf)
   install=iceland-device-kde.install
   bsdtar -xf "$srcdir/kde.tar" -C "$pkgdir"
   install -dm0700 "$pkgdir"/var/lib/iceland/kde-curve

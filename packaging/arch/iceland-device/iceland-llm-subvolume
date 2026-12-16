@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-llm-subvolume (iceland-device 0.28.53-30 SD3): recipe for the `@llm` btrfs subvolume holding LLM
+# model files. Model files are big, written once and read with O_DIRECT; on the root subvolume
+# (compress=zstd:1) O_DIRECT reads are broken/slow (report 7l), and copy-on-write only costs time for
+# write-once data. So `@llm` gets NO compression (mount without compress=; the root's compress=
+# mount option does not apply to a differently-mounted subvolume) and its models/ directory gets
+# nodatacow (chattr +C on the empty directory, before any file is created in it - +C only takes effect
+# for files created afterwards).
+#
+#   iceland-llm-subvolume           dry-run (DEFAULT): print the exact commands, change nothing
+#   iceland-llm-subvolume --apply   really create @llm (root only; needs --device or a btrfs / it can read)
+#   iceland-llm-subvolume --device DEV --mountpoint DIR --apply
+#
+# --apply creates the subvolume in the btrfs TOP level (subvolid=5) next to @ (the Arch root subvolume
+# layout: arch-root is mounted at /), makes models/ inside it with +C, unmounts, and PRINTS the fstab
+# line to add - it never edits /etc/fstab. Refuses if @llm already exists in the top level.
+# Removable: umount /srv/llm, remove the fstab line, btrfs subvolume delete <top>/@llm.
+set -u
+
+APPLY=0
+DEVICE=
+MOUNTPOINT=/srv/llm
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--apply) APPLY=1 ;;
+	--device) [ $# -ge 2 ] || { echo "--device needs a value" >&2; exit 2; }; DEVICE=$2; shift ;;
+	--device=*) DEVICE=${1#--device=} ;;
+	--mountpoint) [ $# -ge 2 ] || { echo "--mountpoint needs a value" >&2; exit 2; }; MOUNTPOINT=$2; shift ;;
+	--mountpoint=*) MOUNTPOINT=${1#--mountpoint=} ;;
+	-h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+	-*) echo "unknown argument: $1 (see the header)" >&2; exit 2 ;;
+	*) [ -z "$DEVICE" ] && DEVICE=$1 ;;
+	esac
+	shift
+done
+
+discover_device() {
+	# /dev/mapper/<name> from findmnt's SOURCE (/dev/mapper/foo[/@subvol]) - as in storage-probe.sh
+	src=$(findmnt -n -o SOURCE / 2>/dev/null | sed 's/\[.*//')
+	[ -n "$src" ] && [ "$src" != "$DEVICE" ] && DEVICE=$src
+	return 0
+}
+discover_device
+[ -n "$DEVICE" ] || DEVICE='<device-of-/ (findmnt SOURCE)>'
+
+uuid_of() {
+	blkid -s UUID -o value "$1" 2>/dev/null || echo '<uuid>'
+}
+
+plan() {
+	cat <<EOF
+DRY-RUN: would create the @llm subvolume (nothing is changed; re-run with --apply as root to do it):
+  1. verify:        btrfs subvolume show /
+  2. mount top:     mount -o subvolid=5 $DEVICE <top-mount>
+  3. create:        btrfs subvolume create <top-mount>/@llm
+  4. nodatacow dir: mkdir <top-mount>/@llm/models && chattr +C <top-mount>/@llm/models
+                    (empty dir first: +C applies only to files created after it; put model files in models/)
+  5. unmount:       umount <top-mount>
+  6. fstab line (printed, NOT written - add it by hand):
+       UUID=$(uuid_of "$DEVICE" 2>/dev/null) $MOUNTPOINT btrfs defaults,noatime,subvol=@llm 0 0
+       (no compress= here on purpose: that is what keeps O_DIRECT and the write-once files uncompressed;
+        nodatacow comes from the +C above, it is not a mount option)
+  7. verify after mounting: findmnt $MOUNTPOINT; lsattr -d $MOUNTPOINT/models (expect ----C------)
+EOF
+}
+
+if [ "$APPLY" = 0 ]; then
+	plan
+	exit 0
+fi
+
+[ "$(id -u)" = 0 ] || { echo "iceland-llm-subvolume: --apply needs root" >&2; exit 1; }
+command -v btrfs >/dev/null 2>&1 || { echo "iceland-llm-subvolume: btrfs-progs missing" >&2; exit 1; }
+case "$DEVICE" in
+''|\<*) echo "iceland-llm-subvolume: no device known (findmnt failed?): pass --device DEV" >&2; exit 1 ;;
+esac
+btrfs subvolume show / >/dev/null 2>&1 || { echo "iceland-llm-subvolume: / is not btrfs" >&2; exit 1; }
+TOP=$(mktemp -d /run/iceland-llm-top.XXXXXX)
+cleanup() {
+	# shellcheck disable=SC2317 # invoked by the trap below, not dead code
+	mountpoint -q "$TOP" 2>/dev/null && umount "$TOP"
+	rmdir "$TOP" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+mount -o subvolid=5 "$DEVICE" "$TOP" || { echo "iceland-llm-subvolume: mounting the top level failed" >&2; exit 1; }
+if [ -e "$TOP/@llm" ]; then
+	echo "iceland-llm-subvolume: $TOP/@llm already exists: refusing (delete it first if you mean to recreate it)" >&2
+	exit 1
+fi
+btrfs subvolume create "$TOP/@llm" || exit 1
+mkdir "$TOP/@llm/models"
+chattr +C "$TOP/@llm/models" || echo "iceland-llm-subvolume: WARNING chattr +C failed (is $TOP/@llm/models empty?)" >&2
+umount "$TOP"
+trap - EXIT INT TERM
+rmdir "$TOP"
+echo "iceland-llm-subvolume: @llm created (empty, models/ is +C). Add this fstab line by hand:"
+echo "  UUID=$(uuid_of "$DEVICE") $MOUNTPOINT btrfs defaults,noatime,subvol=@llm 0 0"
+echo "then: systemctl daemon-reload && mount $MOUNTPOINT   (verify: lsattr -d $MOUNTPOINT/models)"
+exit 0

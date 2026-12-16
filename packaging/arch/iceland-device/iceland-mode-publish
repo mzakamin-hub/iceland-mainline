@@ -12,12 +12,22 @@
 # (one stat; the file is in the user's home, which this root service only reads). Runs on its own (not inside
 # iceland-cover-detect, which only starts with the sensor hub), so the mode is right even when the hub is down.
 #   iceland-mode-publish [--once]
-import glob, os, pwd, sys
+# 0.28.53-30 E1 (PLAN-Q92O section 5 E1): the same mode is also published as a uinput switch device
+# "iceland tablet mode" carrying SW_TABLET_MODE (1 = tablet, 0 = laptop, i.e. a BT keyboard is connected), for
+# KWin tablet mode (on-screen keyboard / virtual keyboard behaviour). The switch follows the FINAL mode above
+# (the keyboard rule, unless the owner's tile override wins); it is created once for the process life, like the
+# cover detector's lid device. Switch it off with TABLET_MODE_SWITCH=no in /etc/iceland/mode-publish.conf
+# (or /run/iceland/mode-publish.conf, the test overlay); --once writes only the mode file (no uinput). If
+# /dev/uinput cannot be opened the mode file still works and the switch is retried on the 2 s tick.
+import fcntl, glob, os, pwd, struct, sys, time
 import gi
 gi.require_version("GUdev", "1.0")
 from gi.repository import GLib, GUdev
 
 MODE = "/run/iceland/mode"
+CONFS = ("/etc/iceland/mode-publish.conf", "/run/iceland/mode-publish.conf")
+SW_TABLET_MODE = 0x01                    # include/uapi/linux/input-event-codes.h
+EV_SYN, EV_SW = 0, 5
 
 
 def log(msg):
@@ -60,12 +70,124 @@ def override():
     return v if v in ("tablet", "laptop") else "auto"
 
 
+def parse_conf(text):
+    """KEY=VALUE lines of a mode-publish.conf text (comments and blanks skipped)"""
+    c = {}
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if "=" in line:
+            k, v = (x.strip() for x in line.split("=", 1))
+            if k:
+                c[k] = v.strip('"')
+    return c
+
+
+def read_conf(paths=None):
+    c = {"TABLET_MODE_SWITCH": "yes"}
+    for path in (CONFS if paths is None else paths):
+        try:
+            c.update(parse_conf(open(path).read()))
+        except OSError:
+            pass
+    return c
+
+
+def switch_enabled(c=None):
+    return (c or read_conf()).get("TABLET_MODE_SWITCH", "yes") != "no"
+
+
+def tablet_switch_value(mode):
+    """SW_TABLET_MODE value for a mode: 1 in tablet mode (no keyboard), 0 with a keyboard (laptop)"""
+    return 1 if mode == "tablet" else 0
+
+
+def _ioc(d, nr, size):
+    return (d << 30) | (size << 16) | (ord("U") << 8) | nr
+
+
+UI_SET_EVBIT, UI_SET_SWBIT = _ioc(1, 100, 4), _ioc(1, 109, 4)
+UI_DEV_SETUP, UI_DEV_CREATE, UI_DEV_DESTROY = _ioc(1, 3, 92), _ioc(0, 1, 0), _ioc(0, 2, 0)
+
+
+class TabletModeSwitch:
+    """the uinput SW_TABLET_MODE device; creation failure only disables the switch (the mode file still works)"""
+
+    def __init__(self, enabled=True):
+        self.fd = None
+        self.state = None
+        self.enabled = bool(enabled)
+        self.warned = False
+        if self.enabled:
+            self.create()
+
+    def create(self):
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+            fcntl.ioctl(fd, UI_SET_EVBIT, EV_SW)
+            fcntl.ioctl(fd, UI_SET_SWBIT, SW_TABLET_MODE)
+            fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 0x06, 0x1d6b, 0x0105, 1,
+                                                      b"iceland tablet mode", 0))
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+        except OSError as e:
+            if not self.warned:
+                log("SW_TABLET_MODE switch unavailable (%s); mode file only" % e)
+                self.warned = True
+            return False
+        self.fd, self.state, self.warned = fd, None, False
+        return True
+
+    def set(self, mode):
+        v = tablet_switch_value(mode)
+        if self.fd is None:
+            if self.enabled:
+                self.create()
+            if self.fd is None:
+                return
+        if v == self.state:
+            return
+        self.state = v
+        now = time.time()
+        s, us = int(now), int((now % 1) * 1e6)
+        try:
+            os.write(self.fd, struct.pack("llHHi", s, us, EV_SW, SW_TABLET_MODE, v) +
+                     struct.pack("llHHi", s, us, EV_SYN, 0, 0))
+        except OSError as e:
+            log("SW_TABLET_MODE write failed (%s); recreating the device" % e)
+            self.close()
+            self.state = None
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd, self.state = None, None
+
+
 class Publisher:
-    def __init__(self):
+    def __init__(self, use_switch=True):
         self.mode = None
         self.last_ovr = None
         self.settle = 0
+        self.sw_enabled = switch_enabled() if use_switch else False
+        self.switch = TabletModeSwitch(self.sw_enabled)
         self.evaluate("start")
+
+    def refresh_switch_conf(self):
+        """TABLET_MODE_SWITCH=no in the conf removes the uinput device; yes (re)creates it and re-sends the mode"""
+        want = switch_enabled()
+        if want == self.sw_enabled and (not want or self.switch.fd is not None):
+            return
+        self.sw_enabled = want
+        self.switch.enabled = want
+        if want:
+            if self.switch.create() and self.mode is not None:
+                self.switch.set(self.mode)
+        else:
+            self.switch.close()
+            log("SW_TABLET_MODE switch off (TABLET_MODE_SWITCH=no)")
 
     def evaluate(self, why):
         ovr = override()
@@ -81,6 +203,8 @@ class Publisher:
             os.replace(tmp, MODE)
             log("%s (%s; override %s, real keyboard %s)" % (mode, why, ovr, "yes" if kb else "no"))
             self.mode = mode
+        if self.switch.enabled:
+            self.switch.set(mode)
         return False
 
     def uevent(self, client, action, dev):
@@ -95,13 +219,14 @@ class Publisher:
         return self.evaluate("input hotplug")
 
     def tick(self):
+        self.refresh_switch_conf()
         if override() != self.last_ovr:
             self.evaluate("override changed")
         return True
 
 
 def main():
-    p = Publisher()
+    p = Publisher(use_switch="--once" not in sys.argv)
     if "--once" in sys.argv:
         return
     client = GUdev.Client.new(["input"])

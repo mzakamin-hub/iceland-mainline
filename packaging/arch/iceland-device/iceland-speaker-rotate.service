@@ -1,0 +1,16 @@
+# iceland-device 0.28.53-30 E2: speakers follow the screen rotation (crossed filter-chain sink as the
+# configured default output in the two flipped orientations). User unit, iceland-speaker-default's shape.
+# Off: ENABLED=0 in /etc/iceland/speaker-rotate.conf, or the PipeWire 65- drop-in's context property.
+[Unit]
+Description=OnePlus Pad 4: swap the speakers left/right with the screen rotation
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+ExecStart=/usr/libexec/iceland/iceland-speaker-rotate
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

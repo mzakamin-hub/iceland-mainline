@@ -1,0 +1,249 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-torch (iceland-device 0.28.53-30 E3): the rear flash LEDs as a torch, from the KDE launcher
+# (iceland-torch.desktop) or a terminal. Devices: the LED class flash devices of &pmh0101_flash in
+# kaanapali-oneplus-iceland.dts (yellow:flash-0, white:flash-1; driver leds-qcom-flash,
+# CONFIG_LEDS_QCOM_FLASH, torch mode through the class brightness). The current cap is the DT's own:
+# led-max-microamp = 500000 (500 mA, stock's torch current per die, both dies) - this tool never asks
+# for more than a device's max_brightness, and BRIGHTNESS_PERCENT in /etc/iceland/torch.conf can only
+# lower it. Writing brightness to a flash LED is torch mode in this driver (no strobe is ever triggered
+# here). Auto-off after TIMEOUT_S (default 300 s): `on` forks a sleeper that writes brightness 0 unless
+# `off`/`toggle` got there first (state in /run/iceland/torch.state).
+# Privilege: sysfs brightness is root-only, so on/off/toggle re-execute through pkexec
+# (org.iceland.torch.set, the active local session; `iceland-torch __root ...` is that root entry).
+# `status` needs no privilege. ENABLED=0 in torch.conf refuses `on`.
+# Tests: ICELAND_TORCH_LEDS_ROOT (default /sys/class/leds), ICELAND_TORCH_DRYRUN=1 prints the writes.
+import glob, os, signal, subprocess, sys, time
+
+LEDS = os.environ.get("ICELAND_TORCH_LEDS_ROOT", "/sys/class/leds")
+CONF = os.environ.get("ICELAND_TORCH_CONF", "/etc/iceland/torch.conf")
+RUN = os.environ.get("ICELAND_TORCH_RUN", "/run/iceland")
+STATE = os.path.join(RUN, "torch.state")
+DRYRUN = os.environ.get("ICELAND_TORCH_DRYRUN") == "1"
+SELF = "/usr/bin/iceland-torch"
+
+
+def log(msg):
+    print("iceland-torch: " + msg, flush=True)
+
+
+def conf():
+    c = {"ENABLED": "1", "TIMEOUT_S": "300", "BRIGHTNESS_PERCENT": "100"}
+    try:
+        for line in open(CONF):
+            line = line.split("#", 1)[0].strip()
+            if "=" in line:
+                k, v = (x.strip() for x in line.split("=", 1))
+                c[k] = v.strip('"')
+    except OSError:
+        pass
+    return c
+
+
+def read(path, default=None):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return default
+
+
+def flash_leds():
+    """(name, dir) of the flash LED class devices currently present, sorted by name"""
+    out = []
+    for d in sorted(glob.glob(os.path.join(LEDS, "*flash*"))):
+        if os.path.isdir(d) and read(os.path.join(d, "max_brightness")) is not None:
+            out.append((os.path.basename(d), d))
+    return out
+
+
+def brightness_of(d):
+    v = read(os.path.join(d, "brightness"), "0")
+    try:
+        return int(v)
+    except ValueError:
+        return 0
+
+
+def write_brightness(d, value):
+    path = os.path.join(d, "brightness")
+    if DRYRUN:
+        log("DRYRUN: echo %d > %s" % (value, path))
+        return
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def read_state():
+    try:
+        st = {}
+        for line in open(STATE):
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                st[k] = v
+        return st
+    except OSError:
+        return {}
+
+
+def write_state(st):
+    if DRYRUN:
+        log("DRYRUN: state %s" % st)
+        return
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    tmp = STATE + ".new"
+    with open(tmp, "w") as f:
+        for k in sorted(st):
+            f.write("%s=%s\n" % (k, st[k]))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def kill_sleeper(st):
+    try:
+        pid = int(st.get("pid", "0"))
+    except ValueError:
+        return
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def sleeper(token, timeout_s):
+    """child after `on`: after the timeout, switch off unless the state token changed (off/toggle/another on)"""
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        try:
+            os.dup2(devnull, fd)
+        except OSError:
+            pass
+    time.sleep(max(0, timeout_s))
+    st = read_state()
+    if st.get("token") != token:
+        return
+    for _name, d in flash_leds():
+        try:
+            write_brightness(d, 0)
+        except OSError:
+            pass
+    try:
+        os.unlink(STATE)
+    except OSError:
+        pass
+
+
+def root_on():
+    c = conf()
+    if c.get("ENABLED", "1") == "0":
+        log("ENABLED=0 in %s: torch refused" % CONF)
+        return 1
+    leds = flash_leds()
+    if not leds:
+        log("no flash LED class device under %s (DT &pmh0101_flash / CONFIG_LEDS_QCOM_FLASH missing?)" % LEDS)
+        return 1
+    try:
+        pct = max(0, min(100, int(c.get("BRIGHTNESS_PERCENT", "100"))))
+        timeout_s = max(1, int(c.get("TIMEOUT_S", "300")))
+    except ValueError:
+        pct, timeout_s = 100, 300
+    kill_sleeper(read_state())
+    for name, d in leds:
+        try:
+            mx = int(read(os.path.join(d, "max_brightness"), "0") or 0)
+        except ValueError:
+            mx = 0
+        value = max(0, min(mx, mx * pct // 100)) if pct else 0
+        write_brightness(d, value)
+        log("%s: brightness %d of %d (DT torch cap)" % (name, value, mx))
+    if DRYRUN:
+        return 0
+    token = "%d-%d" % (int(time.time()), os.getpid())   # minted before the fork, so parent and sleeper agree
+    pid = os.fork()
+    if pid == 0:
+        sleeper(token, timeout_s)
+        os._exit(0)
+    write_state({"pid": str(pid), "token": token, "deadline": str(int(time.time()) + timeout_s)})
+    log("torch on; auto-off in %d s (iceland-torch off)" % timeout_s)
+    return 0
+
+
+def root_off():
+    kill_sleeper(read_state())
+    leds = flash_leds()
+    if not leds:
+        log("no flash LED class device under %s" % LEDS)
+        return 1
+    for _name, d in leds:
+        write_brightness(d, 0)
+    if not DRYRUN:
+        try:
+            os.unlink(STATE)
+        except OSError:
+            pass
+    log("torch off")
+    return 0
+
+
+def status():
+    leds = flash_leds()
+    if not leds:
+        print("torch: no flash LED class device (nothing to show)")
+        return 1
+    on = False
+    for name, d in leds:
+        b, mx = brightness_of(d), read(os.path.join(d, "max_brightness"), "?")
+        on = on or b > 0
+        print("torch: %s brightness %d/%s" % (name, b, mx))
+    st = read_state()
+    if on and st.get("deadline"):
+        left = max(0, int(st["deadline"]) - int(time.time())) if st["deadline"].isdigit() else "?"
+        print("torch: on (auto-off in %s s)" % left)
+    elif on:
+        print("torch: on (no auto-off state; iceland-torch off)")
+    else:
+        print("torch: off")
+    return 0
+
+
+def root_toggle():
+    if any(brightness_of(d) > 0 for _n, d in flash_leds()):
+        return root_off()
+    return root_on()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__ or "usage: iceland-torch on|off|toggle|status")
+        return 0 if argv else 2
+    root = argv[0] == "__root"
+    args = argv[1:] if root else argv
+    if not args:
+        print("usage: iceland-torch on|off|toggle|status", file=sys.stderr)
+        return 2
+    cmd = args[0]
+    if cmd == "status":
+        return status()
+    if cmd not in ("on", "off", "toggle"):
+        print("usage: iceland-torch on|off|toggle|status", file=sys.stderr)
+        return 2
+    if not root and os.geteuid() != 0 and not DRYRUN:
+        pkexec = "/usr/bin/pkexec" if os.path.exists("/usr/bin/pkexec") else "pkexec"
+        try:
+            return subprocess.call([pkexec, "--disable-environment", SELF, "__root", cmd])
+        except OSError as e:
+            log("pkexec failed (%s): run as root or install polkit" % e)
+            return 1
+    if cmd == "on":
+        return root_on()
+    if cmd == "off":
+        return root_off()
+    return root_toggle()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -15,7 +15,10 @@ set -f
 irq=${2:-}
 case "$irq" in ''|*[!0-9]*) exit 0 ;; esac
 CHIPS=" msm_mdss "
-NAMES=" gpu-irq gmu hfi "
+# 0.28.53-30 SD1: qcom-mcq-esi (the UFS MCQ queue interrupts) is banned too, so the optional
+# iceland-mcq-pin service's pinning (round-robin single CPUs) is not moved again by irqbalance; without
+# that service the ban only leaves the kernel's own affinity alone.
+NAMES=" gpu-irq gmu hfi qcom-mcq-esi "
 ncpu=0
 while read -r first rest; do
 	if [ "$ncpu" = 0 ]; then

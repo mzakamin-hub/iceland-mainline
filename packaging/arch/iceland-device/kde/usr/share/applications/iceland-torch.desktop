@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Torch
+GenericName=Rear flash torch
+Comment=Rear flash as a torch (stock torch current, auto-off after 5 min)
+Exec=/usr/bin/iceland-torch toggle
+Icon=flashlight
+Terminal=false
+Categories=Utility;
+StartupNotify=false

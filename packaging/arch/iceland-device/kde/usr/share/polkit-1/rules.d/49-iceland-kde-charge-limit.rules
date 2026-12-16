@@ -1,13 +1,20 @@
-// iceland-device-kde 0.28-36: ONE writer of the battery's charge-limit thresholds. UPower writes
-// charge_control_start_threshold / charge_control_end_threshold (80 / 85 %, 61-iceland-battery.hwdb) whenever its
-// switch is on ("Preserve Battery Health" in GNOME Settings, the "Charge limit" switch of the Bypass Charging item in
-// Plasma) and again at every UPower start; iceland-battery-guard follows the kernel's thresholds. Plasma's own
-// charge-limit setting (System Settings > Power Management, powerdevil's KAuth helper) would write other values that
-// UPower overwrites at the next boot: refused here, so the two never fight. Plasma still READS the thresholds
-// (getthreshold) and shows 80 / 85 %. Remove this file to let Plasma write them (then switch UPower's off).
+// iceland-device-kde 0.28.53-30 E8 (was -36..-29: PowerDevil refused outright): the user charge limit is
+// the kernel's charge_control_start_threshold / charge_control_end_threshold on qcom-battmgr-bat
+// (qcom_battmgr OPLUS variant, end 100 = no limit; iceland-battery-guard follows the thresholds whoever
+// wrote them). Two writers stand behind the same sysfs pair:
+//   - UPower, when its "Preserve Battery Health" switch is on: 80 / 85 % (61-iceland-battery.hwdb),
+//     reapplied at every UPower start;
+//   - Plasma's charge-limit setting (System Settings > Power Management, powerdevil's KAuth helper
+//     org.kde.powerdevil.chargethresholdhelper.setthreshold): the user's chosen end threshold.
+// Since -30 setthreshold is let through (PowerDevil's own polkit policy for its helper applies, i.e.
+// the settings change asks as usual) so the KDE slider works; to make a PowerDevil choice stick across
+// UPower restarts, turn UPower's switch off (the Bypass Charging plasmoid's limit switch) - otherwise
+// UPower's 80/80->85 pair returns at its next start (documented in CHANGES-30.md E8).
+// Conservation mode stays refused: this driver has no conservation mode (its charge_behaviour is the
+// guard's inhibit lever, not a fixed 80 % mode), and PowerDevil must not invent one from it.
+// Remove this file to also let PowerDevil write the conservation mode (not recommended here).
 polkit.addRule(function(action, subject) {
-    if (action.id == "org.kde.powerdevil.chargethresholdhelper.setthreshold" ||
-        action.id == "org.kde.powerdevil.chargethresholdhelper.setconservationmode") {
+    if (action.id == "org.kde.powerdevil.chargethresholdhelper.setconservationmode") {
         return polkit.Result.NO;
     }
 });

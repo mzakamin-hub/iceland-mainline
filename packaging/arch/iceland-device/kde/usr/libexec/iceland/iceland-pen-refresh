@@ -1,0 +1,347 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-pen-refresh (iceland-device-kde 0.28.53-30 E5): hold 120 Hz while the pen hovers. The pen is in
+# proximity while its input device reports BTN_TOOL_PEN=1 (EV_KEY 0x140); on that edge this user daemon
+# sets the built-in panel to HOVER_HZ through kscreen-doctor (at or below the thermal cap of
+# /run/iceland/thermal-refresh-hz, the cap iceland-refresh honours), remembering the rate it found.
+# RESTORE_DELAY_S (default 2) after the pen leaves, the policy is restored: SIGUSR1 to iceland-refresh
+# (its 0.28.53-30 re-apply handler runs the battery/AC policy again) when that daemon owns the policy
+# (ENABLED=1 in refresh.conf) and is running; otherwise the remembered rate is set back directly.
+# 0.28.53-31 (Q3, 144 Hz on the charger): with PEN_144 != ok in refresh.conf (the default "unproven") and a panel
+# that ran above 120 Hz before the pen came, the hover rate is held PEN_HOLD_S (30) after the pen leaves instead of
+# RESTORE_DELAY_S; and while the pen is near the panel rate is re-checked every 3 s (a charger plugged in meanwhile
+# would move it to 144 Hz, where the pen may go silent).
+# Settings: /etc/iceland/pen-refresh.conf, then ~/.config/iceland/pen-refresh.conf (ENABLED=0: off).
+# The daemon rescans for the pen device while none is open (hotplug), reads its event node read-only
+# (no grab), and exits at once if ENABLED=0 at start.
+# Tests: ICELAND_PEN_INPUT_SYSFS (default /sys/class/input), ICELAND_PEN_INPUT_DEV (default /dev/input),
+# ICELAND_PEN_KSCREEN_DOCTOR (default kscreen-doctor), ICELAND_PEN_REFRESH_DRYRUN=1 prints the doctor calls.
+import glob, json, os, select, signal, struct, subprocess, sys, time
+
+BTN_TOOL_PEN = 0x140
+EV_KEY = 1
+EVFMT = "llHHi"                      # struct input_event on this kernel (timeval + type + code + value)
+CAP_FILE = "/run/iceland/thermal-refresh-hz"
+SYSFS = os.environ.get("ICELAND_PEN_INPUT_SYSFS", "/sys/class/input")
+DEVROOT = os.environ.get("ICELAND_PEN_INPUT_DEV", "/dev/input")
+DOCTOR = os.environ.get("ICELAND_PEN_KSCREEN_DOCTOR", "kscreen-doctor")
+DRYRUN = os.environ.get("ICELAND_PEN_REFRESH_DRYRUN") == "1"
+
+
+def log(msg):
+    print("iceland-pen-refresh: " + msg, flush=True)
+
+
+def conf():
+    c = {"ENABLED": "1", "HOVER_HZ": "120", "RESTORE_DELAY_S": "2"}
+    for p in ("/etc/iceland/pen-refresh.conf", os.path.expanduser("~/.config/iceland/pen-refresh.conf")):
+        try:
+            for line in open(p):
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = (x.strip() for x in line.split("=", 1))
+                    c[k] = v.strip('"')
+        except OSError:
+            pass
+    return c
+
+
+def refresh_conf():
+    c = {"ENABLED": "1", "BATTERY_HZ": "60", "AC_HZ": "120"}
+    for p in ("/etc/iceland/refresh.conf", os.path.expanduser("~/.config/iceland/refresh.conf")):
+        try:
+            for line in open(p):
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    c[k.strip()] = v.strip()
+        except OSError:
+            pass
+    return c
+
+
+def read_cap():
+    try:
+        v = int(open(CAP_FILE).read().strip() or "0")
+    except (OSError, ValueError):
+        return 0
+    return v if v > 0 else 0
+
+
+def pen_devices():
+    """event node names (eventN) whose device has the BTN_TOOL_PEN key capability"""
+    out = []
+    for dev in sorted(glob.glob(os.path.join(SYSFS, "event*"))):
+        try:
+            caps = open(os.path.join(dev, "device", "capabilities", "key")).read().split()
+        except OSError:
+            continue
+        bits = 0
+        for i, word in enumerate(reversed(caps)):
+            try:
+                bits |= int(word, 16) << (64 * i)
+            except ValueError:
+                bits = 0
+                break
+        if bits >> BTN_TOOL_PEN & 1:
+            out.append(os.path.basename(dev))
+    return out
+
+
+def panel():
+    """the built-in panel from `kscreen-doctor -j`: (name, w, h, hz, [(id, w, h, hz)]) or None (iceland-refresh's rule)"""
+    if DRYRUN and not os.path.exists(DOCTOR) and not _which(DOCTOR):
+        return None
+    try:
+        r = subprocess.run([DOCTOR, "-j"], capture_output=True, text=True, timeout=15)
+        j = json.loads(r.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    outs = [o for o in j.get("outputs", []) if o.get("connected", True) and o.get("enabled", True)]
+    o = next((o for o in outs if str(o.get("name", "")).startswith(("DSI", "eDP"))), outs[0] if outs else None)
+    if o is None:
+        return None
+    modes = [(str(m.get("id")), m.get("size", {}).get("width"), m.get("size", {}).get("height"),
+              float(m.get("refreshRate", 0))) for m in o.get("modes", [])]
+    cur = next((m for m in modes if m[0] == str(o.get("currentModeId"))), None)
+    if cur is None:
+        return None
+    return o.get("name"), cur[1], cur[2], cur[3], modes
+
+
+def _which(cmd):
+    if os.sep in cmd:
+        return os.path.exists(cmd)
+    return any(os.access(os.path.join(d, cmd), os.X_OK) for d in os.environ.get("PATH", "").split(os.pathsep))
+
+
+def set_rate(p, target_hz):
+    """the panel to the mode of its current resolution closest to target_hz, at or below the thermal cap"""
+    name, w, h, hz, modes = p
+    cap = read_cap()
+    same = [(m[0], m[3]) for m in modes if m[1] == w and m[2] == h]
+    if not same:
+        return False
+    ok = [r for r in same if not cap or r[1] <= cap + 0.5] or [min(same, key=lambda r: r[1])]
+    t = min(float(target_hz), cap) if cap else float(target_hz)
+    mid = min(ok, key=lambda r: abs(r[1] - t))[0]
+    best = next(r for r in same if r[0] == mid)
+    if abs(best[1] - hz) < 0.5:
+        return False
+    if DRYRUN:
+        log("DRYRUN: %s output.%s.mode.%s (-> %.0f Hz)" % (DOCTOR, name, best[0], best[1]))
+        return True
+    try:
+        r = subprocess.run([DOCTOR, "output.%s.mode.%s" % (name, best[0])], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("kscreen-doctor failed: %s" % e)
+        return False
+    if r.returncode != 0:
+        log("kscreen-doctor failed: %s" % (r.stderr or "").strip()[:200])
+        return False
+    return True
+
+
+def refresh_pids():
+    """pids of a running iceland-refresh of this user (the policy daemon to signal)"""
+    me = os.getuid()
+    out = []
+    for cmdpath in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            st = os.stat(cmdpath.rpartition("/")[0])
+            if st.st_uid != me:
+                continue
+            args = open(cmdpath, "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if any(a == b"iceland-refresh" or a.endswith(b"/iceland-refresh") for a in args):
+            try:
+                out.append(int(cmdpath.split("/")[2]))
+            except (IndexError, ValueError):
+                pass
+    return out
+
+
+class PenRefresh:
+    def __init__(self):
+        self.fds = {}                # fd -> event name
+        self.buf = {}
+        self.pen_down = False
+        self.pre_rate = None
+        self.restore_at = None
+        self.last_scan = 0.0
+        self.last_conf_tick = 0.0
+
+    def scan(self):
+        now = time.monotonic()
+        if self.fds or now - self.last_scan < 2:
+            return
+        self.last_scan = now
+        for name in pen_devices():
+            path = os.path.join(DEVROOT, name)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            self.fds[fd] = name
+            self.buf[fd] = b""
+            log("watching pen device %s" % path)
+
+    def close(self, fd):
+        name = self.fds.pop(fd, "?")
+        self.buf.pop(fd, None)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        self.last_scan = 0.0
+        if self.pen_down and not self.fds:
+            log("pen device %s gone while hovering: pen treated as away" % name)
+            self.pen_away()
+
+    def hover(self):
+        c = conf()
+        if c.get("ENABLED", "1") == "0":
+            return
+        try:
+            target = float(c.get("HOVER_HZ", "120"))
+        except ValueError:
+            target = 120.0
+        p = panel()
+        if not p:
+            log("pen near but no panel from kscreen-doctor -j: nothing forced")
+            return
+        if self.pre_rate is None:
+            self.pre_rate = p[3]
+        if set_rate(p, target):
+            log("pen near: %.0f -> %s Hz (pre-hover %.0f Hz remembered)" % (p[3], "%g" % target, self.pre_rate))
+        else:
+            log("pen near: panel already at the hover rate (%.0f Hz)" % p[3])
+
+    def hold_check(self):
+        """0.28.53-31: the pen is near and the panel runs above the hover rate (e.g. iceland-refresh moved it to 144 Hz
+        on a charger plug): set the hover rate again"""
+        c = conf()
+        if c.get("ENABLED", "1") == "0":
+            return
+        try:
+            target = float(c.get("HOVER_HZ", "120"))
+        except ValueError:
+            target = 120.0
+        p = panel()
+        if p and p[3] > target + 0.5:
+            if self.pre_rate is None or self.pre_rate < p[3]:
+                self.pre_rate = p[3]
+            if set_rate(p, target):
+                log("pen near: the panel went to %.0f Hz meanwhile -> %g Hz again" % (p[3], target))
+
+    def pen_away(self):
+        self.pen_down = False
+        c = conf()
+        try:
+            delay = max(0, int(c.get("RESTORE_DELAY_S", "2")))
+        except ValueError:
+            delay = 2
+        # 0.28.53-31 (Q3): the panel ran above 120 Hz (144 on the charger) before the pen came and the pen at 144 Hz is
+        # not proven (refresh.conf PEN_144 != ok): hold the hover rate PEN_HOLD_S after the pen's last event, so pauses
+        # in writing do not bounce the panel 120 <-> 144 Hz (each such change is a full modeset)
+        if self.pre_rate is not None and self.pre_rate > 120.5 and refresh_conf().get("PEN_144", "unproven") != "ok":
+            try:
+                delay = max(delay, int(c.get("PEN_HOLD_S", "30")))
+            except ValueError:
+                delay = max(delay, 30)
+        self.restore_at = time.monotonic() + delay
+        log("pen away: policy restore in %d s" % delay)
+
+    def restore(self):
+        self.restore_at = None
+        pre, self.pre_rate = self.pre_rate, None
+        if refresh_conf().get("ENABLED", "1") == "1":
+            pids = refresh_pids()
+            sent = False
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGUSR1)
+                    sent = True
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if sent:
+                log("signalled iceland-refresh (SIGUSR1): policy re-applied")
+                return
+        p = panel()
+        if p and pre:
+            if set_rate(p, pre):
+                log("policy daemon not owning the rate: restored %.0f Hz directly" % pre)
+                return
+        log("nothing to restore (pre-hover rate %s)" % (("%.0f Hz" % pre) if pre else "unknown"))
+
+    def feed(self, fd, data):
+        buf = self.buf[fd] + data
+        size = struct.calcsize(EVFMT)
+        while len(buf) >= size:
+            _s, _us, typ, code, val = struct.unpack_from(EVFMT, buf, 0)
+            buf = buf[size:]
+            if typ == EV_KEY and code == BTN_TOOL_PEN:
+                if val == 1 and not self.pen_down:
+                    self.pen_down = True
+                    self.restore_at = None
+                    self.hover()
+                elif val == 0 and self.pen_down:
+                    self.pen_away()
+        self.buf[fd] = buf
+
+    def run(self):
+        if conf().get("ENABLED", "1") == "0":
+            log("ENABLED=0 in pen-refresh.conf: exiting")
+            return 0
+        log("pen hover rate %s Hz, restore delay %s s" % (conf().get("HOVER_HZ", "120"),
+                                                          conf().get("RESTORE_DELAY_S", "2")))
+        while True:
+            self.scan()
+            now = time.monotonic()
+            if self.restore_at is not None and now >= self.restore_at:
+                self.restore()
+            # 0.28.53-31 (Q3): while the pen is near, re-check every 3 s that the panel is still at (or below) the hover
+            # rate: a charger plugged in meanwhile makes iceland-refresh choose 144 Hz, where the pen may go silent
+            # (no BTN_TOOL_PEN=0 ever comes then); this puts the hover rate back
+            if self.pen_down and now - getattr(self, "last_hold_check", 0.0) > 3:
+                self.last_hold_check = now
+                self.hold_check()
+            if now - self.last_conf_tick > 5:
+                self.last_conf_tick = now
+                if conf().get("ENABLED", "1") == "0" and self.pen_down:
+                    log("ENABLED=0 now: restoring the policy")
+                    self.pen_away()
+                    self.restore_at = time.monotonic()
+            timeout = 0.5
+            if self.restore_at is not None:
+                timeout = max(0.05, min(timeout, self.restore_at - time.monotonic()))
+            if not self.fds:
+                time.sleep(timeout)
+                continue
+            try:
+                ready, _, _ = select.select(list(self.fds), [], [], timeout)
+            except (OSError, ValueError):
+                for fd in list(self.fds):
+                    self.close(fd)
+                continue
+            for fd in ready:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    data = b""
+                if data:
+                    self.feed(fd, data)
+                else:
+                    self.close(fd)
+
+
+def main():
+    try:
+        return PenRefresh().run()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

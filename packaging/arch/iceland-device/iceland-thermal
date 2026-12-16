@@ -117,6 +117,7 @@
 # 30 Hz idle mode, so this reading is never less conservative). This service only publishes the cap in
 # /run/iceland/thermal-refresh-hz (Hz, 0 = none; removed when it stops): the user service iceland-refresh applies it
 # through the compositor (KWin / mutter), the only place that may change the mode. REFRESH=0 in thermal.conf = no cap.
+# 0.28.53-31: gears 6-7 now carry a 120 Hz cap (0 before), for the 144 Hz AC rate (refresh.conf AC_HZ=144).
 import errno, glob, json, os, select, signal, sys, syslog, time
 
 E = os.environ.get
@@ -171,7 +172,10 @@ BOOST_BREAK = [(20, 10)] * 7 + [(10, 5)] * 2 + [(10, 3)] + [(-1, -1)] * 10
 # screenOff section (X:90-96): gear -> (cpu level, gpu level); -2 = the entry does not name it
 SCREEN_OFF_TABLE = {3: (0, -2), 6: (7, 3), 8: (7, 3), 10: (7, 5), 11: (7, -2), 12: (7, -2), 14: (-2, -2)}
 # 0.28-41: the refresh-rate cap per effective gear in Hz (0 = none); stock refreshRate (X:53-72) is 1 from gear 10 (header)
-REFRESH_GEAR = [0] * 8 + [90] * 2 + [60] * 10
+# 0.28.53-31 (Q3, 144 Hz on the charger): 120 Hz at gears 6-7 as well. Stock's FPS map treats 144 and 120 Hz as one
+# level (144/120 -> 90 -> 60); the step 144 -> 120 one gear band before stock's first step is stricter than stock, never
+# looser, and is a no-op for AC_HZ <= 120 (the policy rate is then already at or below the cap).
+REFRESH_GEAR = [0] * 6 + [120] * 2 + [90] * 2 + [60] * 10
 BOOST_DEBOUNCE = 0.25                                     # OURS: input fds re-armed at most every 250 ms
 SAFETY_GEAR = 15
 CHARGE_MA = {1: 1200, 2: 1500, 3: 2000}

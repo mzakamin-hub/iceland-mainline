@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# iceland-mcq-pin (iceland-device 0.28.53-30 SD1): pin the UFS MCQ ESI interrupts ("qcom-mcq-esi", the
+# shared queue-complete interrupts of ufs-qcom) round-robin to single CPUs, the way stock pins them
+# (report 7l: "MCQ IRQs not pinned (stock pins them)"). OPTIONAL and off by default: the unit is not
+# enabled by any preset or install script; enable it deliberately with
+#   systemctl enable --now iceland-mcq-pin.service
+# irqbalance.service does not move them afterwards: iceland-irqbalance-policy bans qcom-mcq-esi by name
+# (since -30), so the pinning stands. CPUs default to 0,1,2,3,4,5 (the non-prime cluster; 6-7 stay free
+# for the big cores, as with irqbalance's banned cplist) - override with ICELAND_MCQ_CPUS in the unit's
+# environment. No IRQ number is baked in: they are found in /proc/interrupts at every run.
+# Tests: ICELAND_INTERRUPTS (default /proc/interrupts), ICELAND_MCQ_IRQ_ROOT (default /proc/irq),
+# ICELAND_MCQ_CPUS, ICELAND_MCQ_DRYRUN=1 (print the writes).
+set -u
+PROC=${ICELAND_INTERRUPTS:-/proc/interrupts}
+IRQROOT=${ICELAND_MCQ_IRQ_ROOT:-/proc/irq}
+CPUS=${ICELAND_MCQ_CPUS:-0,1,2,3,4,5}
+DRY=${ICELAND_MCQ_DRYRUN:-0}
+
+irqs=$(awk '$0 ~ /qcom-mcq-esi/ {sub(/:/, "", $1); if ($1 ~ /^[0-9]+$/) print $1}' "$PROC" 2>/dev/null)
+if [ -z "$irqs" ]; then
+	echo "iceland-mcq-pin: no qcom-mcq-esi interrupts in $PROC (UFS without MCQ ESI? nothing pinned)" >&2
+	exit 0
+fi
+ncpus=$(printf '%s' "$CPUS" | awk -F, '{print NF}')
+i=0
+for irq in $irqs; do
+	cpu=$(printf '%s' "$CPUS" | awk -F, -v n="$((i % ncpus + 1))" '{print $n}')
+	aff="$IRQROOT/$irq/smp_affinity_list"
+	if [ "$DRY" = 1 ]; then
+		echo "DRYRUN: echo $cpu > $aff"
+	elif [ -w "$aff" ]; then
+		echo "$cpu" > "$aff" && echo "iceland-mcq-pin: irq $irq -> CPU $cpu"
+	else
+		echo "iceland-mcq-pin: $aff not writable (skipped)" >&2
+	fi
+	i=$((i + 1))
+done
+exit 0

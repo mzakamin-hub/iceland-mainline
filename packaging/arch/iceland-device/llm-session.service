@@ -1,0 +1,16 @@
+# iceland-device 0.28.53-30 SD4: the LLM session anchor. NOT enabled by default: start it around an LLM
+# job (systemctl start llm-session.service ... job ... systemctl stop llm-session.service) to get the
+# performance hints of llm-session.service.d/10-iceland-llm.conf from start to stop, or copy that drop-in
+# onto the real (system) LLM unit and never start this anchor. Hints are reverted at stop by the drop-in.
+[Unit]
+Description=OnePlus Pad 4: LLM session anchor (performance hints while it runs)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/true
+
+[Install]
+WantedBy=multi-user.target
