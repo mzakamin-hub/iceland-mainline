@@ -1,0 +1,134 @@
+From: Denys Pasishnyi <dpcat237@gmail.com>
+Date: Sat, 21 Nov 2026 19:52:06 +0100
+Subject: [PATCH] libcamera: pipeline: simple: Complete pending requests on
+ stop
+
+When a camera using the software ISP is stopped while requests are still
+in flight, those requests can be left behind in the pipeline handler.
+A request needs both its buffers and, when the IPA provides metadata, the
+IPA metadata before tryCompleteRequest() completes it. Once the software
+ISP and the IPA are stopped, the metadata of the in-flight requests never
+arrives, so they are never completed. The Camera then trips the assertion
+in PipelineHandler::stop():
+
+  assertion "data->queuedRequests_.empty()" failed in stop()
+
+and the application aborts.
+
+This was observed on an OV01A10 sensor behind an Intel IPU6 (Dell XPS
+9320) using the simple pipeline handler with the software ISP, in a
+long-lived process that repeatedly starts and stops the camera. With
+GStreamer, the process aborted after a few start/stop cycles (in one run
+on current master, 7 clean cycles and an abort on the 8th). On v0.7.2 the
+same assertion also took down the PipeWire daemon when libcamera ran
+inside it.
+
+Fix this in SimplePipelineHandler::stopDevice() by completing, once the
+converter or software ISP has been stopped, every request still tracked
+in frameInfo_. Requests whose buffers have all been returned are
+completed, with the same ScalerCrop metadata as a regular completion, and
+the others are cancelled. Their frame information is destroyed before the
+request is handed back, as the application is free to reuse or delete the
+request once it is completed. Apply the same ordering in
+clearIncompleteRequests() for the requests that were queued for
+conversion, and clear frameInfo_ only after both steps.
+
+Signed-off-by: Denys Pasishnyi <dpcat237@gmail.com>
+[iceland project: rebased from master to 0.7.2 with our autofocus patches.
+ 0.7.2 has no ScalerCrop metadata in this pipeline handler, so the line that
+ sets it is left out.]
+Origin: https://patchwork.libcamera.org/patch/29065/ (series 6381, state "new":
+ not accepted, one review with open questions)
+---
+ src/libcamera/pipeline/simple/simple.cpp | 48 ++++++++++++++++++++++++++++++--
+ 1 file changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e191942..c3343e3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -212,6 +212,7 @@ public:
+ 	void clear();
+ 
+ 	SimpleFrameInfo *find(uint32_t frame);
++	std::vector<Request *> requests() const;
+ 
+ private:
+ 	std::map<uint32_t, SimpleFrameInfo> frameInfo_;
+@@ -242,6 +243,15 @@ SimpleFrameInfo *SimpleFrames::find(uint32_t frame)
+ 	return &info->second;
+ }
+ 
++std::vector<Request *> SimpleFrames::requests() const
++{
++	std::vector<Request *> requests;
++	requests.reserve(frameInfo_.size());
++	for (const auto &[frame, info] : frameInfo_)
++		requests.push_back(info.request);
++	return requests;
++}
++
+ struct SimplePipelineInfo {
+ 	const char *driver;
+ 	/*
+@@ -296,6 +306,7 @@ public:
+ 			 Transform transform = Transform::Identity);
+ 	void imageBufferReady(FrameBuffer *buffer);
+ 	void clearIncompleteRequests();
++	void completePendingRequests();
+ 	int handleFocusControls(Request *request);
+ 	void updateAutoFocus(Request *request, uint32_t frame,
+ 			     const ControlList &metadata);
+@@ -1322,8 +1333,40 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ void SimpleCameraData::clearIncompleteRequests()
+ {
+ 	while (!conversionQueue_.empty()) {
+-		pipe()->cancelRequest(conversionQueue_.front().request);
++		Request *request = conversionQueue_.front().request;
+ 		conversionQueue_.pop();
++
++		/*
++		 * Drop the frame information first: once the request is
++		 * completed the application may reuse or free it.
++		 */
++		frameInfo_.destroy(request->sequence());
++		pipe()->cancelRequest(request);
++	}
++}
++
++/*
++ * Complete the requests that are still tracked when the camera is stopped.
++ *
++ * Requests that were being processed by the converter or the software ISP have
++ * had their buffers returned (completed or cancelled) when the ISP was
++ * stopped. If they were also waiting for metadata from the IPA, that metadata
++ * will never arrive as the IPA is stopped too, so tryCompleteRequest() would
++ * never complete them and they would be left in the queue of requests pending
++ * in the pipeline handler.
++ */
++void SimpleCameraData::completePendingRequests()
++{
++	const std::vector<Request *> requests = frameInfo_.requests();
++
++	for (Request *request : requests) {
++		/* See clearIncompleteRequests() for the order of operations. */
++		frameInfo_.destroy(request->sequence());
++
++		if (request->hasPendingBuffers())
++			pipe()->cancelRequest(request);
++		else
++			pipe()->completeRequest(request);
+ 	}
+ }
+ 
+@@ -2073,8 +2116,9 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+-	data->frameInfo_.clear();
+ 	data->clearIncompleteRequests();
++	data->completePendingRequests();
++	data->frameInfo_.clear();
+ 	data->conversionBuffers_.clear();
+ 
+ 	releasePipeline(data);

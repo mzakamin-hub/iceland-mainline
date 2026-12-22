@@ -1,0 +1,280 @@
+# libcamera-iceland: libcamera 0.7.2 as our Fedora build 0.7.2-5.fc45.iceland_af2 (OnePlus Pad 4 cameras).
+# Base: Arch's libcamera packaging (0.7.2-4), split the same way (lib / ipa / tools / gst / python), docs left out.
+# Source and patches = the Fedora af2 SRPM libcamera-0.7.2-5.fc45 (the tarball is pinned by its checksum below):
+#   libcamera-v0.7.2.tar.bz2 (gitlab archive of tag v0.7.2), Fedora's 0001-disable-rpi-pisp + 0002-fix-ov01a10-flickering,
+#   af2 set 0001-0003 (Osilvfe/libcamera 2f4cf4a413, 9afba3cd3d, 1b79c8179a) + 0004 (ours): native manual focus,
+#   soft-ISP luminance-gradient focus metric, contrast-detect AF (dw9800k), AF defaults / settling.
+#   (0004's From / Signed-off-by header carries the project placeholder address; the diff is byte-identical.)
+# meson options = the Fedora spec's (v4l2, no lc-compliance, no libunwind, tests built for the virtual / vimc
+# pipelines, no docs, no rpi-awb-nn) + softisp-gpu forced on (GPU soft ISP) + tracing off (Arch).
+# Package names: *-iceland with provides / conflicts of Arch's libcamera, libcamera-ipa, libcamera-tools,
+# gst-plugin-libcamera, python-libcamera, so pipewire-libcamera & co. resolve against these.
+# New in 0.7.2-6 (22 Dec 2026), nothing here changes a picture:
+#   0005 (ours): two bugs of our 0004: the first autofocus scan of a second recording started late; the front camera (no lens)
+#        reported autofocus states.
+#   0006 (ours, 3 Oct 2026): no more "Device or resource busy" after another program used the other camera. It was in our
+#        0.7.1 build and got lost when the autofocus builds replaced it.
+# New in 0.7.2-6.1 = 0.7.2-6 plus the patches that change the picture or the exposure (22 Dec 2026):
+#   0007 (pocket-debs 0010): exposure, white balance and autofocus measure the whole shown picture, not its top left corner.
+#   0008 (pocket-debs 0007, rebased): the GPU software ISP uses all 10 bits of the sensors.
+#   0009 (ours): bigger exposure steps while the picture is far too dark or too bright.
+#   0010 (ours): properties and gain helper of sc1320cs / sc820cs (metadata and log only).
+#   0011 (libcamera patchwork 29065, series 6381, not accepted yet): no abort when requests are still open at camera stop.
+# Each of 0005-0011 can be left out on its own: delete its line in source=() and its checksum.
+pkgbase=libcamera-iceland
+pkgname=(
+  libcamera-iceland
+  libcamera-iceland-ipa
+  libcamera-iceland-tools
+  gst-plugin-libcamera-iceland
+  python-libcamera-iceland
+)
+pkgver=0.7.2
+pkgrel=6.1
+pkgdesc="A complex camera support library for Linux, OnePlus Pad 4 build (af2 autofocus patches, GPU soft ISP)"
+arch=(aarch64)
+url="https://libcamera.org/"
+license=(LGPL-2.1-or-later)
+makedepends=(
+  glib2
+  gnutls
+  gst-plugins-base
+  gtest
+  libdrm
+  libelf
+  libevent
+  libglvnd
+  libjpeg-turbo
+  libtiff
+  libyaml
+  libyuv
+  mesa
+  meson
+  openssl
+  pybind11
+  python-jinja
+  python-ply
+  python-yaml
+  qt6-base
+  qt6-tools
+  sdl2-compat
+  systemd
+)
+source=(
+  "libcamera-v0.7.2.tar.bz2::https://gitlab.freedesktop.org/camera/libcamera/-/archive/v0.7.2/libcamera-v0.7.2.tar.bz2"
+  0001-disable-rpi-pisp.patch
+  0002-fix-ov01a10-flickering.patch
+  0001-pipeline-simple-add-native-manual-focus-control.patch
+  0002-software_isp-report-a-luminance-gradient-focus-metri.patch
+  0003-pipeline-simple-add-contrast-detect-autofocus.patch
+  0004-pipeline-simple-autofocus-defaults-and-settling-for-.patch
+  0005-pipeline-simple-autofocus-restart-and-fixed-focus-cameras.patch
+  0006-pipeline-simple-do-not-rely-on-cached-link-state.patch
+  0007-debayer_egl-statistics-over-the-shown-part-of-the-frame.patch
+  0008-shaders-read-the-low-bits-of-packed-raw-pixels.patch
+  0009-ipa-simple-agc-big-step-only-when-far-off.patch
+  0010-libcamera-add-SmartSens-sc1320cs-and-sc820cs.patch
+  0011-pipeline-simple-complete-pending-requests-on-stop.patch
+  70-libcamera.rules
+)
+sha256sums=('6f35dd479dd634a1ec50852fa9716c9da81a6c07af93bbf2990f7bbd829f0dfd'
+            'ddd2f9fd1a1a41ccc1065368e6f91c8edce3d836fcce9805d86a7f9f387ebffb'
+            'decdba9c4fec84db065bdb99d6d03f14dcf5bec99347ff841f8781ff9805eebf'
+            'd1ad499be9025133ef47fd948a83788839e628a3385ade9c38b7610439d40ee3'
+            '2343e3a036d191fcc98c61e50f06b52edcf55bac0f1513cd64ceb7b96061f4ba'
+            '6cf893aa02121c56544fbbb67d04eb6bea545fa65d78fbac8740b7eae65b10fc'
+            '90f3ecb6540d144a9fb9509ba836792dbb4fcd43eb65a987c18953acf7b62ef7'
+            '5ff7aea8f3adcb610e605c826f4e8f21bde23e02fd9994fd01afc402de97120e'
+            '50fd0c1b4287824e73a4236f04a0075005bd0cecbe16ecbc247c08203deb35d2'
+            'b8252a9196b56133b200b843cde7bfd90aaabb04e2361513d28bf9a65c5c74fa'
+            '7e67d41870670f6518897ba3cddd02a38377442a37a2896c774ce7ab3633a20f'
+            'c591520fa3d95abe598a22790e4d673034b2d363aa562c02f81bc17c2aec05fd'
+            '0202b097dee5bd2d2a49b7c89fd8b045a6e776865e985c991c21835f8259c882'
+            'bcdd7aa57abb1fadfafa5cea6e2d0ee24f6a581ba5745b58b47a5c8aff0fd2b8'
+            '4fa512367f7602581703e977f4ca1eaed42199faf8ae15f1a7f47986daced955')
+
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="$srcdir/$p/${f#$pkgdir/}"
+    mkdir -p "$(dirname "$d")"
+    mv "$f" "$d"
+    rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")"
+  done
+}
+
+prepare() {
+  cd libcamera-v$pkgver
+  # in the order of source=(): Fedora's Patch01 and Patch02, the af2 set (Patch90-93), then the patches from 0005 on.
+  # -F0: a hunk that does not match exactly stops the build instead of landing in the wrong place.
+  local p
+  for p in "${source[@]}"; do
+    [[ $p == *.patch ]] || continue
+    echo "Applying $p"
+    patch -Np1 -F0 -i "../$p"
+  done
+  # no git in a tarball: give utils/gen-version.sh the version
+  printf "%s\n" "$pkgver" > .tarball-version
+}
+
+build() {
+  # as the Fedora spec (GCC devirtualisation bug https://gcc.gnu.org/bugzilla/show_bug.cgi?id=120345)
+  CFLAGS+=" -Wno-deprecated-declarations"
+  CXXFLAGS+=" -Wno-deprecated-declarations --param=max-devirt-targets=1"
+  local meson_options=(
+    -D v4l2=enabled
+    -D lc-compliance=disabled
+    -D libunwind=disabled
+    -D test=true
+    -D documentation=disabled
+    -D rpi-awb-nn=disabled
+    -D softisp-gpu=enabled
+    -D tracing=disabled
+  )
+  arch-meson libcamera-v$pkgver build "${meson_options[@]}"
+  meson compile -C build
+}
+
+package_libcamera-iceland() {
+  license=(
+    Apache-2.0
+    CC0-1.0
+    'GPL-2.0-only WITH Linux-syscall-note'
+    GPL-2.0-or-later
+    LGPL-2.1-or-later
+    'GPL-2.0-or-later WITH Linux-syscall-note OR BSD-3-Clause'
+    'GPL-2.0-or-later WITH Linux-syscall-note OR MIT'
+  )
+  depends=(
+    glibc
+    gnutls
+    libcamera-iceland-ipa
+    libelf
+    libgcc
+    libglvnd
+    libstdc++
+    libyaml
+    libyuv
+    sh
+    systemd-libs libudev.so
+  )
+  optdepends=(
+    'gst-plugin-libcamera-iceland: GStreamer plugin'
+    'libcamera-iceland-tools: for applications'
+  )
+  provides=("libcamera=$pkgver" libcamera.so libcamera-base.so)
+  conflicts=(libcamera)
+
+  meson install -C build --destdir "$pkgdir"
+  install -vDm 644 libcamera-v$pkgver/LICENSES/{BSD-3-Clause,Linux-syscall-note,MIT}.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+  # Fedora's udev rule: dma_heap for the video group (soft ISP buffers)
+  install -vDm 644 70-libcamera.rules -t "$pkgdir/usr/lib/udev/rules.d/"
+  rm -rf "$pkgdir/usr/share/doc"
+
+  (
+    cd "$pkgdir"
+    _pick libcamera-iceland-ipa usr/lib/libcamera/
+    _pick libcamera-iceland-tools usr/bin/{cam,libcamera-bug-report,qcam}
+    _pick gst-plugin-libcamera-iceland usr/lib/gstreamer-*
+    _pick python-libcamera-iceland usr/lib/python*
+  )
+}
+
+package_libcamera-iceland-ipa() {
+  pkgdesc+=" - signed IPA"
+  license=(
+    BSD-2-Clause
+    CC-BY-SA-4.0
+    CC0-1.0
+    GPL-2.0-or-later
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glibc
+    libcamera-iceland libcamera.so libcamera-base.so
+    libgcc
+    libstdc++
+  )
+  provides=("libcamera-ipa=$pkgver")
+  conflicts=(libcamera-ipa)
+  # stripping requires re-signing of the IPA modules, so it is done here by hand (as Arch)
+  options=(!strip)
+
+  local _lib
+  for _lib in $(find $pkgname/usr/lib/libcamera -type f \( -name '*.so' -o -name '*proxy' \)); do
+    strip --strip-unneeded "$_lib"
+  done
+  for _lib in $(find $pkgname/usr/lib/libcamera -type f -name 'ipa_*.so'); do
+    libcamera-v$pkgver/src/ipa/ipa-sign.sh "$(find build -type f -iname "*ipa-priv-key.pem")" "$_lib" "$_lib.sign"
+  done
+  mv -v $pkgname/* "$pkgdir"
+  install -vDm 644 libcamera-v$pkgver/LICENSES/BSD-2-Clause.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_libcamera-iceland-tools() {
+  pkgdesc+=" - tools"
+  license=(
+    BSD-2-Clause
+    CC0-1.0
+    GPL-2.0-or-later
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glibc
+    libcamera-iceland libcamera.so libcamera-base.so
+    libdrm
+    libevent libevent-2.1.so libevent_pthreads-2.1.so
+    libgcc
+    libjpeg-turbo libjpeg.so
+    libstdc++
+    libtiff libtiff.so
+    libyaml
+    qt6-base
+    sdl2-compat
+  )
+  provides=("libcamera-tools=$pkgver")
+  conflicts=(libcamera-tools)
+
+  mv -v $pkgname/* "$pkgdir"
+  install -vDm 644 libcamera-v$pkgver/LICENSES/BSD-2-Clause.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_gst-plugin-libcamera-iceland() {
+  pkgdesc="Multimedia graph framework - libcamera plugin (OnePlus Pad 4 libcamera build)"
+  license=(
+    CC0-1.0
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glib2 libg{lib,object}-2.0.so
+    glibc
+    gst-plugins-base-libs
+    gstreamer
+    libcamera-iceland libcamera.so libcamera-base.so
+    libgcc
+    libstdc++
+  )
+  provides=("gst-plugin-libcamera=$pkgver")
+  conflicts=(gst-plugin-libcamera)
+
+  mv -v $pkgname/* "$pkgdir"
+}
+
+package_python-libcamera-iceland() {
+  pkgdesc+=" - Python integration"
+  license=(
+    CC0-1.0
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glibc
+    libcamera-iceland
+    libgcc
+    libstdc++
+    python
+  )
+  provides=("python-libcamera=$pkgver")
+  conflicts=(python-libcamera)
+
+  mv -v $pkgname/* "$pkgdir"
+}

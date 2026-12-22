@@ -13,6 +13,8 @@ secrets.
 | `arch/mesa-iceland/` | Mesa (main, 471d3d2) with the Adreno 840 patches, without libdisplay-info: `mesa-iceland`, `vulkan-freedreno-iceland`, `vulkan-swrast-iceland`, `vulkan-virtio-iceland`, `opencl-mesa-iceland` |
 | `arch/kwin-effect-rounded-corners/` | [KDE-Rounded-Corners](https://github.com/matinlotfali/KDE-Rounded-Corners) at a pinned commit |
 | `arch/kwin-effects-better-blur-dx/` | [Better Blur DX](https://github.com/xarblu/kwin-effects-better-blur-dx) 2.6.0 |
+| `arch/libcamera-iceland-af/` | libcamera 0.7.2 with the autofocus patches of the project and two fixes that change no picture (0.7.2-6) |
+| `arch/libcamera-iceland-full/` | the same plus patches that change exposure and dark areas (0.7.2-6.1); install one of the two, the package names are equal |
 
 ## How a build runs
 

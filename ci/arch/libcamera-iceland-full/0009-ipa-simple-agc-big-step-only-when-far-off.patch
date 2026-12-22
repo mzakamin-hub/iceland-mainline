@@ -1,0 +1,57 @@
+From: iceland project <noreply@iceland.invalid>
+Date: Tue, 22 Dec 2026 18:23:47 +0200
+Subject: [PATCH] ipa: simple: agc: Take big steps only when the picture is far
+ off
+
+The software ISP measures the picture only every 4th frame, and since
+0.7.2 (6b5c42a9a, made against flicker) one correction changes the exposure
+by at most 6 % up or 10 % down, and by less near the target. By calculation
+the picture then needs 4 to 10 s to reach the right brightness after a
+start in other light, and up to 16 s after a big change of the light.
+
+Keep the gentle rule of 0.7.2 within half a bin of the target and add
+25 % per bin beyond that, limited to 40 % per correction:
+
+  error 0.3 -> 1.2 %  (as before)      error -0.5 ->  -2 % (as before)
+  error 1.0 -> 16.5 %                  error -1.0 -> -16.5 %
+  error 1.5 -> 31 %  (black picture)   error -2.5 -> -40 % (white picture)
+
+Raising the two constants instead (0.20 / 0.40) would let flat scenes such
+as a wall or a sheet of paper pump: their mean jumps from one bin to the
+next, between an error of -0.5 and +0.5, and never settles.
+
+By calculation (the real source file of this rule, synthetic scenes) a start
+now takes 1 to 2.5 s and a big change of the light up to 4 s, without
+overshoot, and mains flicker moves the exposure no more than before. Not
+measured on the tablet yet.
+
+Signed-off-by: iceland project <noreply@iceland.invalid>
+---
+ src/ipa/simple/algorithms/agc.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index a13a755..f5acb6c 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -59,7 +59,7 @@ static constexpr float kExpProportionalGain = 0.04;
+  * Maximum multiplicative step per frame, to bound the correction when the
+  * scene changes dramatically.
+  */
+-static constexpr float kExpMaxStep = 0.15;
++static constexpr float kExpMaxStep = 0.40;
+ 
+ Agc::Agc()
+ {
+@@ -80,7 +80,10 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	 * determines the direction: positive error means too dark (increase),
+ 	 * negative means too bright (decrease).
+ 	 */
+-	float step = std::clamp(static_cast<float>(error) * kExpProportionalGain,
++	/* gentle within half a bin of the target (a flat scene jumps between -0.5 and +0.5), faster beyond it */
++	double far = std::max(0.0, std::abs(error) - 0.5);
++	float step = std::clamp(static_cast<float>(error * kExpProportionalGain +
++						   std::copysign(far * 0.25, error)),
+ 				-kExpMaxStep, kExpMaxStep);
+ 	float factor = 1.0f + step;
+ 

@@ -1,0 +1,94 @@
+From: iceland project <noreply@iceland.invalid>
+Date: Tue, 22 Dec 2026 17:32:26 +0200
+Subject: [PATCH] libcamera: Add properties and gain helpers for the SmartSens
+ sc1320cs and sc820cs
+
+libcamera does not know the two sensors of the OnePlus Pad 4: every program
+that opens a camera logs 8 warnings, and the gain in the metadata reads 128
+to 8192 instead of 1 to 64.
+
+The gain control of our driver (sc1320cs.c) is the total gain times 128,
+linear, for both sensors. The black levels are those of our tuning files
+(64 and 65 at 10 bits), which keep priority. Exposure and picture do not
+change: the exposure code multiplies the gain, with or without the helper,
+and 0002-fix-ov01a10-flickering.patch makes its smallest step one code of
+the driver.
+
+The sensor delays stay empty on purpose: our tests of October disagree, and
+the simple pipeline handler does not use them on this device (no frame start
+event). One warning per sensor stays.
+
+For our package only: libcamera takes no contributions made with AI help.
+
+Signed-off-by: iceland project <noreply@iceland.invalid>
+---
+ src/ipa/libipa/camera_sensor_helper.cpp           | 32 +++++++++++++++++++++++
+ src/libcamera/sensor/camera_sensor_properties.cpp | 12 +++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 9457d62..a8102a4 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -827,6 +827,38 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
+ 
++class CameraSensorHelperSc1320cs : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperSc1320cs()
++	{
++		/* Stock tuning data: 64 at 10 bits. */
++		blackLevel_ = 4096;
++		/*
++		 * The gain control of the driver (sc1320cs.c) is the total
++		 * gain times 128: 128 (1x) to 8192 (64x), linear.
++		 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("sc1320cs", CameraSensorHelperSc1320cs)
++
++class CameraSensorHelperSc820cs : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperSc820cs()
++	{
++		/* Stock tuning data: 65 at 10 bits. */
++		blackLevel_ = 4160;
++		/*
++		 * The gain control of the driver (sc1320cs.c) is the total
++		 * gain times 128: 128 (1x) to 8192 (64x), linear.
++		 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 128 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("sc820cs", CameraSensorHelperSc820cs)
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 2804315..3041481 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -503,6 +503,18 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "sc1320cs", {
++			/* 1.12 um, from the stock camera characteristics of the OnePlus Pad 4. */
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {},
++			.sensorDelays = { },
++		} },
++		{ "sc820cs", {
++			/* 1.12 um, from the stock camera characteristics of the OnePlus Pad 4. */
++			.unitCellSize = { 1120, 1120 },
++			.testPatternModes = {},
++			.sensorDelays = { },
++		} },
+ 		{ "vd55g1", {
+ 			.unitCellSize = { 2160, 2160 },
+ 			.testPatternModes = {

@@ -1,0 +1,85 @@
+From: pocket-debs
+Date: Fri, 11 Dec 2026 12:00:00 +0100
+Subject: [PATCH] libcamera: software_isp: debayer_egl: Statistics over the shown part of the frame
+Description:
+ The GPU debayer scales the frame to the output keeping its aspect ratio
+ and shows its top left part. The statistics window had the size of the
+ output at the top left corner of the frame: for a 640x480 output of a
+ 4656x3496 frame one fiftieth of it, so exposure and white balance followed
+ whatever was in that corner.
+ .
+ Compute the scale at configure time and take the statistics over the part
+ of the frame the output shows.
+Origin: vendor, https://github.com/masterxq/pocket-debs/blob/87c355f7f7671d47c4da94d8fe4fd717442abae8/libcamera/patches/0010-debayer-egl-statistics-window.patch
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-11
+Comment: iceland project, 22 Dec 2026: taken unchanged, only the line numbers follow our 0.7.2 tree. Our autofocus
+ measures sharpness in the same window (patch 0002), so it now looks at the whole shown picture too.
+---
+ src/libcamera/software_isp/debayer_egl.cpp | 29 ++++++++++++-----------------
+ src/libcamera/software_isp/debayer_egl.h   |  2 +-
+ 2 files changed, 13 insertions(+), 18 deletions(-)
+
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..fae34db 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -332,18 +332,19 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	outputSize_ = outputCfg.size;
+ 	nativeOutputSize_ = outSizeRange.max;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
+-		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
+-		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
+-
+ 	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * Scale the output size from the native size the algorithm produces for
++	 * the input size. Keep the aspect ratio and prefer cropping over black
++	 * bars: the output shows the top left part of the scaled frame.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	scale_ = std::max(static_cast<float>(outputSize_.width) / nativeOutputSize_.width,
++			  static_cast<float>(outputSize_.height) / nativeOutputSize_.height);
++
++	/* The statistics cover the part of the frame the output shows */
++	stats_->setWindow(Rectangle(Size(std::min<unsigned int>(outputSize_.width / scale_,
++								nativeOutputSize_.width),
++					 std::min<unsigned int>(outputSize_.height / scale_,
++								nativeOutputSize_.height))));
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+@@ -404,13 +405,7 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / (inputConfig_.stride - 1),
+ 			   1.0f / (height_ - 1) };
+ 	GLfloat Stride = (GLfloat)width_ / (shaderStridePixels_ / bytesPerPixel_);
+-	/*
+-	 * Scale the output size from the native size the algorithm produces for
+-	 * the input size. Keep the aspect ratio and prefer cropping over black
+-	 * bars.
+-	 */
+-	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+-				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
++	GLfloat scale = scale_;
+ 	GLfloat trans = -(1.0f - scale);
+ 	GLfloat projMatrix[] = {
+ 		scale, 0, 0, 0,
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..5e27319 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -112,7 +112,7 @@ private:
+ 	GLint contrastExpUniformDataIn_;
+ 
+ 	Size nativeOutputSize_;
+-	Rectangle window_;
++	float scale_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	eGL egl_;
+ 	uint32_t width_;

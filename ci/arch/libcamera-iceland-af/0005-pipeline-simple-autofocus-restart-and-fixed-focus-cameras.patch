@@ -1,0 +1,62 @@
+From: iceland project <noreply@iceland.invalid>
+Date: Tue, 22 Dec 2026 20:30:00 +0200
+Subject: [PATCH] pipeline: simple: start the first scan at once, no focus
+ metadata without a lens
+
+Two bugs of our own patch 0004 (autofocus defaults and settling):
+
+- resetAutoFocus() did not clear afCurrentFrame_ and afMoveFrame_, but the
+  frame numbers start at 0 again with every start(). The first scan of a
+  second session on the same camera object (PipeWire keeps it) therefore
+  waited at the start of the range for as many frames as the session before
+  had lasted: 60 s of recording = 60 s without autofocus.
+- updateAutoFocus() did not check for a focus lens. A fixed-focus camera
+  (sc820cs, front) reported AfMode, AfState and FocusAbsolute with every
+  request, although it does not offer these controls.
+
+No other behaviour changes: the scan itself, its steps and its result stay
+as they are.
+
+Both bugs were found by the Y700-Next project, which carries our patch
+(linux/camera/patches/y700-0005-lens-open-only-while-streaming.patch at
+c7c2b1638116). This is our own version of these two changes only; the rest
+of that patch (closing the lens device while idle) is not needed here,
+because our lens driver is powered only while the sensor streams.
+
+Signed-off-by: iceland project <noreply@iceland.invalid>
+---
+ src/libcamera/pipeline/simple/simple.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 65fa0a7..7c12653 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -984,6 +984,13 @@ void SimpleCameraData::resetAutoFocus()
+ {
+ 	cancelAutoFocus();
+ 	afLockedFoM_ = 0;
++	/*
++	 * Frame numbers start at 0 again with every start(). The numbers of
++	 * the previous session would hold back the first scan for as many
++	 * frames as that session lasted.
++	 */
++	afCurrentFrame_ = 0;
++	afMoveFrame_ = 0;
+ 	afMoved_ = false;
+ 	afStartPending_ = focusLens_ != nullptr;
+ }
+@@ -991,6 +998,13 @@ void SimpleCameraData::resetAutoFocus()
+ void SimpleCameraData::updateAutoFocus(Request *request, uint32_t frame,
+ 				       const ControlList &metadata)
+ {
++	/*
++	 * A camera without a focus lens does not offer the autofocus
++	 * controls, so it must not report them in its metadata either.
++	 */
++	if (!focusLens_)
++		return;
++
+ 	afCurrentFrame_ = frame;
+ 	const int32_t framePosition =
+ 		request->_d()->metadata()

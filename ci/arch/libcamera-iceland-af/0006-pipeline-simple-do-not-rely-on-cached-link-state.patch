@@ -1,0 +1,64 @@
+From: iceland project <noreply@iceland.invalid>
+Date: Sat, 3 Oct 2026 11:41:03 +0300
+Subject: [PATCH] libcamera: pipeline: simple: Do not rely on cached link state
+
+SimpleCameraData::setupLinks() disables only the links that its cached
+copy of the media graph marks as enabled, and enables the pipeline link
+only if the cache marks it as disabled. The cache is filled once when
+the media device is enumerated and only follows the changes made by the
+same process.
+
+When another process has used the media device in the meantime, for
+instance `cam` capturing from a different camera of the same device,
+the kernel link state differs from the cache. On the OnePlus Pad 4 both
+sensors are routed through msm_csid0 and CAMSS accepts a single enabled
+link on a CSID sink pad. A long-running process such as WirePlumber
+then fails to configure the other camera:
+
+  Failed to setup link 'msm_csiphy4'[1] -> 'msm_csid0'[0]: Device or resource busy
+
+Disable all non-immutable links other than the pipeline link
+unconditionally and always enable the pipeline link. The kernel treats
+a setup request that does not change the link state as a no-op, so this
+only costs a few extra ioctls when configuring the pipeline.
+
+This is our patch 0005 of the 0.7.1 build "iceland2", which passed its
+tablet test on 3 Oct 2026 and was lost when the autofocus builds replaced
+that package. The change is the same, line for line; only the header now
+carries the project's placeholder address. The OPD2413 Fedora port found
+the same cause independently (its libcamera patch 0110).
+
+Signed-off-by: iceland project <noreply@iceland.invalid>
+---
+ src/libcamera/pipeline/simple/simple.cpp | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 7c12653..e191942 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1134,8 +1134,13 @@ int SimpleCameraData::setupLinks()
+ 				if (link == sinkLink)
+ 					continue;
+ 
+-				if ((link->flags() & MEDIA_LNK_FL_ENABLED) &&
+-				    !(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
++				/*
++				 * Do not rely on the cached link state: another
++				 * process may have changed the links since the
++				 * media graph was enumerated. Disabling a link
++				 * that is already disabled is a no-op.
++				 */
++				if (!(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 					ret = link->setEnabled(false);
+ 					if (ret < 0)
+ 						return ret;
+@@ -1143,7 +1148,7 @@ int SimpleCameraData::setupLinks()
+ 			}
+ 		}
+ 
+-		if (!(sinkLink->flags() & MEDIA_LNK_FL_ENABLED)) {
++		if (!(sinkLink->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 			ret = sinkLink->setEnabled(true);
+ 			if (ret < 0)
+ 				return ret;
