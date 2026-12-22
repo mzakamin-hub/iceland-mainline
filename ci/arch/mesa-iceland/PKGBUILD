@@ -1,0 +1,396 @@
+# mesa-iceland: Mesa for the OnePlus Pad 4 (Adreno 840)
+#    This is the form for the CI build (ci/README.md): the workflow makes the Mesa tarball from _giturl / _commit after it has
+#    checked _tree; makepkg fetches the venus-protocol and crate archives.
+#  - 27.0.0_devel.git20261215.471d3d2-2: same source and patches as -1.
+#    -D display-info=disabled: turnip / lavapipe / venus no longer link libdisplay-info. Its soname changes with every
+#    minor release (0.3 = .so.3, 0.4 = .so.4); Mesa uses it only for HDR data and the name of a monitor driven directly
+#    (VK_KHR_display, src/vulkan/wsi/wsi_common_display.c), which a Wayland desktop does not use.
+#    libLLVM.so in depends: makepkg turns it into libLLVM.so=23.1-64, so pacman refuses an update that would take the
+#    LLVM our GL driver is linked to instead of leaving the tablet without a desktop.
+#  - 27.0.0_devel.git20261215.471d3d2-1 (15 Dec 2026): source moved to mesa main
+#    471d3d2ec61e62e79a3a5b92f7ddbaabb673eb65 (15 Dec 2026, `git archive`, 116 commits past the -5 base, 599 past the -4 base).
+#    Same 16 patches as -5 (9121 9127-9130 9138 9141 9142 9156-9160 9168-9170), unchanged, all apply (offsets only).
+#    pkgver carries the new git date, so pkgrel restarts at 1; the release string stays unique as iceland1.6 (_icerel).
+#  - pkgrel 5 (14 Dec 2026): source moved to mesa main f8c9e3d52782c4ccf0607bec83849271c8e9a5ee (14 Dec 2026,
+#    `git archive`, 483 commits past the -4 base). Dropped as merged upstream: 9155 (c3e169f), 9161-9167 (ae269c1, 4a8bf17,
+#    b6d490e, e893319, 37af98a, 7578f49, d1ceff6); the base also brings MR !47276's find_lsb fix (ed2c40e + b2b2bfc) and
+#    MR !46946 (fb-fetch GMEM sync, 313d972, already in the -4 base). Kept unchanged: 9121 9127-9130 9138 9141 9142
+#    9156-9160 (incl. the wait-boost / syncobj deadline / autotune fence bits that go with the vendor GMU + preemption).
+#    New: 9168 (MR !46619 head e32b2dd, open), 9169 (SunUEFI 2a79fdc: EOPNOTSUPP = empty display list, downstream),
+#    9170 (SunUEFI d55321b: renderonly scanout height align 4 on a6xx+, downstream).
+#  - pkgrel 4 (13 Dec 2026): -3 (main 0242c59e + 14 patches) plus 7 upstream main commits as 9161-9167:
+#    M1 = 9161-9163 (!47215 A840 occupancy / WG wave limits + FS dual wave pair, !47332 fix), M2 = 9164-9166 (!47203 ir3 (ei) / last-baryf),
+#    9167 (!47276 icsel_eqz in lower_bit_size). Same base tarball and sources as -3.
+#  - pkgrel 3 (8 Dec 2026): source moved to mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (27.0.0-devel, 8 Dec 2026, `git archive`);
+#    the patches upstreamed since are dropped, 9121 9127-9130 9138 9141 9142 kept (regenerated on main), 9131 9132
+#    9140 dropped (closed upstream: fixed / kernel fix / superseded), new 9155 (!47011), 9156 (autotune fence) and
+#    9157-9160 (wait-boost + syncobj wait deadlines) from joonhoekim/mesa-a8xx.
+#    The lines below describe pkgrel 1-2 (staging/26.3 6cd33b7) and are kept as history.
+# pkgrel 1-2 = the tree of our Fedora build
+# 26.3.1^git20261120.6cd33b7-1.fc45.iceland1:
+#  - source: mesa-26.3.1-git20261120.6cd33b7.tar.xz = `git archive` of mesa staging/26.3 commit
+#    6cd33b7f68ee04c5270215591b2d29535af291bd (tree 51fe67c7...), the same file as in the Fedora SRPM; no network fetch;
+#  - pkgrel 2 (q92l, 30 Nov 2026): 9122 refreshed to MR !45904 head 9eb4bc78 (26.3 backport, same tree in effect),
+#    9143-9154 (12 upstream turnip / ir3 / freedreno fixes from main) appended after 9142;
+#  - patches 9101-9142 of packaging/mesa (A840 turnip / ir3 / freedreno MRs + armada 0016 / 0017), applied in the
+#    spec's order; venus-protocol v1.1.3 unpacked into subprojects (as the spec's %prep);
+#  - meson options from the Fedora spec where they apply (platforms x11,wayland; freedreno-kmds msm,virtio;
+#    gallium-va; gles1 / gles2; gbm; glx=dri; egl; glvnd; shared LLVM; valgrind; libunwind; lmsensors; spirv-tools;
+#    vulkan-layers device-select; rusticl ON because the Fedora build enables it (with_opencl) -> opencl-mesa-iceland),
+#    with the driver lists CUT to what the tablet uses:
+#      gallium: freedreno, zink, llvmpipe, softpipe, virgl     vulkan: freedreno (turnip), swrast (lavapipe), virtio
+#    (no teflon / NPU, no nouveau / NVK, so no NVK crates); b_ndebug=true as Arch.
+# Not Arch's 17-way split: mesa-iceland (GL / EGL / GLES / GBM / DRI / VA / device-select layer) + vulkan-freedreno-iceland
+# + vulkan-swrast-iceland + vulkan-virtio-iceland + opencl-mesa-iceland, each with provides / conflicts of Arch's names
+# (mesa, mesa-libgl, libgl, libegl, libgles, opengl-driver, libva-mesa-driver, vulkan-driver, vulkan-freedreno,
+# vulkan-swrast, vulkan-virtio, vulkan-mesa-implicit-layers, opencl-mesa, opencl-driver).
+pkgbase=mesa-iceland
+_rusticl=true
+pkgname=(
+  mesa-iceland
+  vulkan-freedreno-iceland
+  vulkan-swrast-iceland
+  vulkan-virtio-iceland
+)
+[[ $_rusticl == true ]] && pkgname+=(opencl-mesa-iceland)
+_giturl=https://gitlab.freedesktop.org/mesa/mesa.git
+_commit=471d3d2ec61e62e79a3a5b92f7ddbaabb673eb65
+_tree=f8a60522335189ea7f1e423f18ae9fab7a4db2cb   # tree id of _commit
+_ver=27.0.0-devel-git20261215.471d3d2
+pkgver=27.0.0_devel.git20261215.471d3d2
+pkgrel=2
+_icerel=7   # release-string counter (VERSION 27.0.0-devel-iceland1.7), independent of pkgrel
+_epoch=1   # Arch's mesa epoch, used in the provides so versioned dependencies like mesa>=1:... resolve
+pkgdesc="Open-source OpenGL / Vulkan drivers, OnePlus Pad 4 (Adreno 840) build of mesa main 471d3d2 (27.0.0-devel) + A840 patches"
+url="https://www.mesa3d.org/"
+arch=(aarch64)
+license=("MIT AND BSD-3-Clause AND SGI-B-2.0")
+makedepends=(
+  bison
+  clang
+  cmake
+  elfutils
+  expat
+  flex
+  glibc
+  glslang
+  libclc
+  libdrm
+  libelf
+  libgcc
+  libglvnd
+  libpng
+  libstdc++
+  libunwind
+  libva
+  libx11
+  libxcb
+  libxdamage
+  libxext
+  libxfixes
+  libxml2
+  libxrandr
+  libxshmfence
+  libxxf86vm
+  llvm
+  llvm-libs
+  lm_sensors
+  meson
+  python-lxml
+  python-mako
+  python-packaging
+  python-ply
+  python-pycparser
+  python-yaml
+  rust
+  rust-bindgen
+  spirv-llvm-translator
+  spirv-tools
+  systemd-libs
+  valgrind
+  vulkan-headers
+  vulkan-icd-loader
+  wayland
+  wayland-protocols
+  xcb-util-keysyms
+  xorgproto
+  zlib
+  zstd
+)
+options=(
+  # upstream considers LTO broken (Arch: !lto)
+  !lto
+)
+source=(
+  "mesa-$_ver.tar.xz"
+  Mesa-MLAA-License-Clarification-Email.txt
+  "venus-protocol-v1.1.3.tar.gz::https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/v1.1.3/venus-protocol-v1.1.3.tar.gz"
+  9121-mr45926-tu-wait-for-vm-bind-unmap-completion-before-free.patch
+  9127-mr44712-ir3-lower-copies-don-t-split-partially-blocked-c.patch
+  9128-mr37924-ir3-add-opt-absneg-pass.patch
+  9129-mr43714-tu-don-t-flush-for-sysmem-resolves-if-there-are.patch
+  9130-mr43272-tu-synchronize-access-between-no-rast-order-and.patch
+  9138-mr46556-ir3-keep-the-preamble-early-on-gpus-with-early-p.patch
+  9141-armada0016-freedreno-a8xx-wait-for-zpass-done-sample-count.patch
+  9142-armada0017-freedreno-a8xx-emit-an-rb-done-ts-event-after-ea.patch
+  9156-a8xx0003-freedreno-a6xx-write-the-autotune-fence-on-a7xx.patch
+  9157-a8xx0037-freedreno-drm-wait-boost-when-waiting-on-a-fence.patch
+  9158-a8xx0038-util-sync-provider-pass-a-wait-deadline-to-kernel.patch
+  9159-a8xx0039-vulkan-drm-syncobj-wait-deadline-on-blocking-waits.patch
+  9160-a8xx0040-tu-syncobj-wait-deadline-with-the-msm-backend.patch
+  9168-mr46619-wsi-display-return-vk-error-unknown-on-drm-resource-query.patch
+  9169-sunuefi-wsi-display-empty-display-list-on-render-only-nodes.patch
+  9170-sunuefi-freedreno-align-renderonly-scanout-height.patch
+  "syn-2.0.87.tar.gz::https://static.crates.io/crates/syn/syn-2.0.87.crate"
+  "proc-macro2-1.0.86.tar.gz::https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.86.crate"
+  "quote-1.0.35.tar.gz::https://static.crates.io/crates/quote/quote-1.0.35.crate"
+  "unicode-ident-1.0.12.tar.gz::https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.12.crate"
+)
+# mesa main needs the syn proc-macro crate (+ proc-macro2, quote, unicode-ident) for src/util/rust (rusticl): the
+# crate files of subprojects/*.wrap (static.crates.io, hashes = the wraps' source_hash) are fetched by makepkg and go into
+# subprojects/packagecache, so meson uses them without a download (arch-meson runs with --wrap-mode=nodownload).
+# Build-time only (proc macro), nothing of them is shipped.
+_crates=(syn-2.0.87.tar.gz proc-macro2-1.0.86.tar.gz quote-1.0.35.tar.gz unicode-ident-1.0.12.tar.gz)
+noextract=(venus-protocol-v1.1.3.tar.gz "${_crates[@]}")
+sha256sums=('c3c91bf418d9106ed5966a06a4f5ba825589f37d7e0a7f91488ec90cad138e8b'
+            '68e7be52203a4457ea97d9c4744661a07fc3d78edb44a86b43349fb66f09147a'
+            'c5a362ca28e0a35042db1baeadaf9183500b216841e49d72714b80bae50b4445'
+            '868fbe6e4df6052ac2245b83f37ab56d3b03ab9a4f89228d9838e1e9002e4f16'
+            'f4397e86fdea2cef1835738c83e5e1da0b8136b1c54e1a67e6381157e972fc49'
+            '10c4bdf8a1b844e0d6c1a4fccdf6b170dd447ee9675e3c7917162e793a27871a'
+            'e297303b92aa354b369f516b31187eb78407a6760c6c5c42b32f97fcd27f9ece'
+            '29c35545d7f31bf6988119cf121b8b6f064fb7b08d7253143a09972324628467'
+            'e1367374ba8b40627f00b6a031f564131c8df0a4f17625244c5507749bd8e16e'
+            '082dad1f67d7a080f9f60ec5d767dd049a4fa105e395d7e50527826aff47192a'
+            'c0b25465fa2310e88550c7f3ada8a6513c2056cd89dd3668c79ef5db3efb1848'
+            '0e0563e328bd79898460d38450c450101331fa1829796670a8f1f56aa605f677'
+            '466e542b1e6a3a2699b179d588138ee3a7b99fb0b33cafb68dcc542a107914fb'
+            'c5265e723ac235545ee7e10ee84cbb57a8a322d7a7b45ea1a986f40f0ac692f0'
+            'eacf9202adcb37585fa0a1b36498ef0f40b8fa577cbb9132b4ff09af41951029'
+            '6dc69886aa8f391074ef80c71ca085ed53b7861cd12908e9b4c3301b6a89f8d7'
+            '8a4e4a49b1577b5e527de36b280661b61fe5141034e2fe321c8a24e57fe797ea'
+            '9cf0ae3bac8c2d5bee522e156cc7b0a1d0e3a740f1eaada7fd13396e0724d54f'
+            'bce1058d8d05a5813dc42ae2d848824f0e38e3bd8689d3ba16ada731dd4e63d7'
+            '25aa4ce346d03a6dcd68dd8b4010bcb74e54e62c90c573f394c46eae99aba32d'
+            '5e719e8df665df0d1c8fbfd238015744736151d4445ec0836b8e628aae103b77'
+            '291ec9ab5efd934aaf503a6466c5d5251535d108ee747472c3977cc5acc868ef'
+            '3354b9ac3fae1ff6755cb6db53683adb661634f67557942dea4facebec0fee4b')
+
+_meson_options=(
+  -D b_ndebug=true
+  -D platforms=x11,wayland
+  -D gallium-drivers=freedreno,zink,llvmpipe,softpipe,virgl
+  -D vulkan-drivers=freedreno,swrast,virtio
+  -D freedreno-kmds=msm,virtio
+  -D gallium-va=enabled
+  -D gallium-mediafoundation=disabled
+  -D teflon=false
+  -D gallium-rusticl=$_rusticl
+  -D vulkan-layers=device-select
+  -D gles1=enabled
+  -D gles2=enabled
+  -D opengl=true
+  -D gbm=enabled
+  -D glx=dri
+  -D egl=enabled
+  -D glvnd=enabled
+  -D intel-rt=disabled
+  -D microsoft-clc=disabled
+  -D llvm=enabled
+  -D shared-llvm=enabled
+  -D valgrind=enabled
+  -D build-tests=false
+  -D libunwind=enabled
+  -D lmsensors=enabled
+  -D android-libbacktrace=disabled
+  -D spirv-tools=enabled
+  -D display-info=disabled
+  -D vulkan-loader-rpath=
+  -D vulkan-manifest-per-architecture=false
+)
+
+prepare() {
+  cd mesa-$_ver
+  local p
+  for p in ../91[0-9][0-9]-*.patch; do
+    echo "Applying ${p##*/}"
+    patch -Np1 -i "$p"
+  done
+  cp ../Mesa-MLAA-License-Clarification-Email.txt docs/
+  # venus-protocol for the virtio Vulkan driver (git archive does not bundle it; no wrap download)
+  mkdir -p subprojects/venus-protocol-1.1.3
+  tar -xzf ../venus-protocol-v1.1.3.tar.gz -C subprojects/venus-protocol-1.1.3 --strip-components=1
+  # rust crates for src/util/rust (see _crates): meson takes them from the package cache, no download
+  mkdir -p subprojects/packagecache
+  for p in "${_crates[@]}"; do cp -L "../$p" subprojects/packagecache/; done
+  # release string carries the package release (Chromium GPU cache invalidation, as Arch)
+  [ "$(cat VERSION)" = 27.0.0-devel ]
+  echo "27.0.0-devel-iceland$_epoch.$_icerel" > VERSION
+}
+
+build() {
+  arch-meson mesa-$_ver build "${_meson_options[@]}"
+  meson compile -C build
+}
+
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="$srcdir/$p/${f#$pkgdir/}"
+    mkdir -p "$(dirname "$d")"
+    mv -v "$f" "$d"
+    rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")"
+  done
+}
+
+package_mesa-iceland() {
+  depends=(
+    expat
+    glibc
+    libdrm
+    libelf
+    libgcc
+    libglvnd
+    libstdc++
+    libunwind
+    libx11
+    libxcb
+    libxext
+    libxfixes
+    libxshmfence
+    libxxf86vm
+    llvm-libs
+    libLLVM.so
+    lm_sensors
+    spirv-tools
+    wayland
+    zlib
+    zstd
+  )
+  optdepends=(
+    "vulkan-freedreno-iceland: Vulkan (turnip) for the Adreno 840"
+    "opengl-man-pages: for the OpenGL API man pages"
+  )
+  provides=(
+    "mesa=$_epoch:$pkgver-$pkgrel"
+    "mesa-libgl=$_epoch:$pkgver-$pkgrel"
+    "libva-mesa-driver=$_epoch:$pkgver-$pkgrel"
+    "vulkan-mesa-implicit-layers=$_epoch:$pkgver-$pkgrel"
+    "vulkan-mesa-device-select=$_epoch:$pkgver-$pkgrel"
+    libgl
+    libegl
+    libgles
+    libva-driver
+    opengl-driver
+  )
+  conflicts=(
+    mesa
+    mesa-libgl
+    libva-mesa-driver
+    vulkan-mesa-implicit-layers
+    vulkan-mesa-device-select
+  )
+
+  meson install -C build --destdir "$pkgdir" --no-rebuild
+
+  (
+    local libdir=usr/lib
+    cd "$pkgdir"
+
+    if [[ $_rusticl == true ]]; then
+      _pick opencl $libdir/libRusticlOpenCL*
+      _pick opencl etc/OpenCL/vendors/rusticl.icd
+    fi
+
+    _pick vkfdreno $libdir/libvulkan_freedreno.so
+    _pick vkfdreno usr/share/vulkan/icd.d/freedreno_icd.json
+
+    _pick vkswrast $libdir/libvulkan_lvp.so
+    _pick vkswrast usr/share/vulkan/icd.d/lvp_icd.json
+
+    _pick vkvirtio $libdir/libvulkan_virtio.so
+    _pick vkvirtio usr/share/vulkan/icd.d/virtio_icd.json
+
+    rm -rf usr/share/doc
+
+    # indirect rendering
+    ln -sr $libdir/libGLX_{mesa,indirect}.so.0
+  )
+
+  install -Dm644 mesa-$_ver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+_vkdepends=(
+  expat
+  glibc
+  libdrm
+  libgcc
+  libstdc++
+  libx11
+  libxcb
+  libxshmfence
+  systemd-libs
+  vulkan-icd-loader
+  wayland
+  xcb-util-keysyms
+  zlib
+  zstd
+)
+
+package_vulkan-freedreno-iceland() {
+  pkgdesc="Open-source Vulkan driver for Adreno GPUs (turnip), OnePlus Pad 4 build"
+  depends=("${_vkdepends[@]}" spirv-tools "mesa-iceland=$pkgver-$pkgrel")
+  optdepends=("vulkan-mesa-layers: additional vulkan layers")
+  provides=("vulkan-freedreno=$_epoch:$pkgver-$pkgrel" vulkan-driver)
+  conflicts=(vulkan-freedreno)
+  mv vkfdreno/* "$pkgdir"
+  install -Dm644 mesa-$_ver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-swrast-iceland() {
+  pkgdesc="Open-source Vulkan driver for CPUs (lavapipe), OnePlus Pad 4 mesa build"
+  depends=("${_vkdepends[@]}" llvm-libs libLLVM.so spirv-tools "mesa-iceland=$pkgver-$pkgrel")
+  optdepends=("vulkan-mesa-layers: additional vulkan layers")
+  provides=("vulkan-swrast=$_epoch:$pkgver-$pkgrel" vulkan-driver)
+  conflicts=(vulkan-swrast vulkan-mesa)
+  mv vkswrast/* "$pkgdir"
+  install -Dm644 mesa-$_ver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_vulkan-virtio-iceland() {
+  pkgdesc="Open-source Vulkan driver for Virtio-GPU (Venus), OnePlus Pad 4 mesa build"
+  depends=("${_vkdepends[@]}" "mesa-iceland=$pkgver-$pkgrel")
+  optdepends=("vulkan-mesa-layers: additional vulkan layers")
+  provides=("vulkan-virtio=$_epoch:$pkgver-$pkgrel" vulkan-driver)
+  conflicts=(vulkan-virtio)
+  mv vkvirtio/* "$pkgdir"
+  install -Dm644 mesa-$_ver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}
+
+package_opencl-mesa-iceland() {
+  pkgdesc="Open-source OpenCL drivers (rusticl), OnePlus Pad 4 mesa build"
+  # Arch x86 has a separate clang-libs; Arch Linux ARM ships libclang-cpp in "clang" itself (1st build: the
+  # clang-libs dependency was unresolvable at install, 23 Nov)
+  depends=(
+    clang
+    expat
+    glibc
+    libdrm
+    libelf
+    libgcc
+    libstdc++
+    llvm-libs
+    libLLVM.so
+    spirv-llvm-translator
+    spirv-tools
+    zlib
+    zstd
+    libclc
+    "mesa-iceland=$pkgver-$pkgrel"
+  )
+  optdepends=("opencl-headers: headers necessary for OpenCL development")
+  provides=("opencl-mesa=$_epoch:$pkgver-$pkgrel" opencl-driver)
+  conflicts=(opencl-mesa opencl-clover-mesa opencl-rusticl-mesa)
+  mv opencl/* "$pkgdir"
+  install -Dm644 mesa-$_ver/docs/license.rst -t "$pkgdir/usr/share/licenses/$pkgname"
+}

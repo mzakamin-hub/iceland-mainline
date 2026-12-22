@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cryolitia PukNgae <cryolitia.pukngae@linux.dev>
+Date: Mon, 23 Nov 2026 16:11:07 +0800
+Subject: [PATCH] wsi/display: Return VK_ERROR_UNKNOWN on DRM resource query
+ failure
+
+If a KMS device is unplugged, DRM_IOCTL_MODE_GETRESOURCES can fail
+with ENODEV. Display and plane enumeration currently report this as
+VK_ERROR_OUT_OF_HOST_MEMORY.
+
+drmModeGetResources() returns NULL for both ioctl and allocation
+failures and does not document errno on failure. Return VK_ERROR_UNKNOWN
+when this query fails.
+
+Generated-by: LLM
+(cherry picked from commit e32b2ddbf8adb780cb04bf10decafdfecdc1aef7)
+---
+ src/vulkan/wsi/wsi_common_display.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index ea546b58439..04bf9e469e0 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -903,7 +903,7 @@ wsi_get_connectors(VkPhysicalDevice physicalDevice)
+ 
+    if (!mode_res) {
+       mtx_unlock(&wsi->connectors_mutex);
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
++      return VK_ERROR_UNKNOWN;
+    }
+ 
+    /* Get current information */
+-- 
+2.43.0
+

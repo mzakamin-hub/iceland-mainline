@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Arch Linux ARM packages for the OnePlus Pad 4, built natively on GitHub's arm64 runner: one job per directory
+# ci/arch/<package>/ that has a PKGBUILD. Each job takes the official Arch Linux ARM root file system (signature checked),
+# updates it, installs the build dependencies of the PKGBUILD and runs makepkg as a normal user in that container.
+# Output: one artifact per package with the .pkg.tar.zst files, the PKGBUILD as built and SHA256SUMS (7 days).
+# The packages are unsigned test builds. No secrets, no signing here (see ci/README.md).
+name: arch-packages
+
+on:
+  push:
+    branches: [ci/arch-packages]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # the .sig next to the root file system is made with the key of the Arch Linux ARM build system; its public part comes
+  # from the Arch Linux ARM keyring repository, the fingerprint is pinned here
+  ALARM_ROOTFS: http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+  ALARM_KEYRING: https://raw.githubusercontent.com/archlinuxarm/archlinuxarm-keyring/91e6b11698f8df66042d56aaa56fbe9c9263847d/archlinuxarm.gpg
+  ALARM_KEY: 68B3537F39A313B3E574D06777193F152BDBE6A6
+
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      packages: ${{ steps.list.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Package directories
+        id: list
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(ci/arch/*/PKGBUILD)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error title=arch-packages::no ci/arch/*/PKGBUILD"; exit 1; }
+          packages=$(printf '%s\n' "${files[@]}" | cut -d/ -f3 | jq -Rcn '[inputs]')
+          echo "$packages"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: list
+    name: ${{ matrix.package }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.list.outputs.packages) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      PKG: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A PKGBUILD with _giturl, _commit and _tree wants its first source (<name>.tar.xz) as `git archive` of that commit.
+      # Its checksum is replaced in the build copy only if the archive differs byte for byte (git / xz version), and only
+      # after the tree id matched. All other sources are in the directory or fetched and checked by makepkg.
+      - name: Source tarball from git (tree id checked)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/src" "$RUNNER_TEMP/out"
+          cp -a "ci/arch/$PKG" "$RUNNER_TEMP/src/"
+          cd "$RUNNER_TEMP/src/$PKG"
+          mapfile -t v < <(bash -c 'source ./PKGBUILD; printf "%s\n" "${_giturl:-}" "${_commit:-}" "${_tree:-}" "${source[0]}" "${sha256sums[0]}"')
+          url=${v[0]} commit=${v[1]} tree=${v[2]} tarball=${v[3]} sum=${v[4]}
+          if [ -z "$url" ]; then echo "$PKG has no such source"; exit 0; fi
+          git init -q "$RUNNER_TEMP/git"
+          for try in 1 2 3; do
+            git -C "$RUNNER_TEMP/git" fetch -q --depth 1 "$url" "$commit" && break
+            echo "fetch of $commit failed (try $try)"; sleep 30
+          done
+          got=$(git -C "$RUNNER_TEMP/git" rev-parse --verify "$commit^{tree}")
+          [ "$got" = "$tree" ] || { echo "::error title=$PKG::tree $got of $commit, expected $tree"; exit 1; }
+          echo "commit $commit, tree $tree: as recorded"
+          git -C "$RUNNER_TEMP/git" archive --format=tar --prefix="${tarball%.tar.xz}/" "$commit" | xz -T0 -9 > "$tarball"
+          rm -rf "$RUNNER_TEMP/git"
+          new=$(sha256sum "$tarball" | cut -d' ' -f1)
+          if [ "$new" = "$sum" ]; then
+            echo "$tarball: sha256 $sum, as in the PKGBUILD"
+          else
+            echo "$tarball: same tree, other bytes: sha256 $new instead of $sum in the build copy of the PKGBUILD"
+            sed -i "s/$sum/$new/" PKGBUILD
+          fi
+
+      - name: Arch Linux ARM root file system (signature checked)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/alarm"; mkdir -p "$dir"; cd "$dir"
+          get() { curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors --connect-timeout 30 --speed-limit 100000 --speed-time 60 -o "$2" "$1"; }
+          get "$ALARM_KEYRING" keyring.gpg
+          get "$ALARM_ROOTFS.sig" rootfs.tar.gz.sig
+          get "$ALARM_ROOTFS" rootfs.tar.gz
+          export GNUPGHOME="$dir/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import keyring.gpg
+          gpg --batch --status-fd 1 --verify rootfs.tar.gz.sig rootfs.tar.gz > status.txt || true
+          if ! grep -q '^\[GNUPG:\] GOODSIG ' status.txt || ! grep -q "^\[GNUPG:\] VALIDSIG $ALARM_KEY " status.txt; then
+            cat status.txt; echo "::error title=root file system::no good signature by $ALARM_KEY"; exit 1
+          fi
+          grep '^\[GNUPG:\] VALIDSIG ' status.txt
+          sha256sum rootfs.tar.gz
+          docker import rootfs.tar.gz alarm-base
+          rm -rf "$dir"
+
+      # The steps with "shell: docker exec" run inside this container: the runner writes the step's script into
+      # RUNNER_TEMP, which the container sees at the same path. The nofile limit keeps fakeroot fast.
+      - name: Start the build container
+        run: |
+          docker run -d --pull never --name arch --hostname iceland-build --ulimit nofile=65536:65536 \
+            -v "$RUNNER_TEMP:$RUNNER_TEMP:ro" -v "$RUNNER_TEMP/src:/src:ro" -v "$RUNNER_TEMP/out:/out" \
+            alarm-base sleep infinity
+
+      - name: Keyring, full update, base-devel
+        shell: docker exec -e PKG arch bash -euo pipefail {0}
+        run: |
+          # in a container: no download sandbox (landlock), no free-space check (overlay file system)
+          sed -i 's/^#\?CheckSpace/#CheckSpace/' /etc/pacman.conf
+          grep -q '^DisableSandbox' /etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          cat > /etc/pacman.d/mirrorlist <<'EOF'
+          # official Arch Linux ARM mirrors: by location first, then single ones
+          Server = http://mirror.archlinuxarm.org/$arch/$repo
+          Server = http://fl.us.mirror.archlinuxarm.org/$arch/$repo
+          Server = http://ca.us.mirror.archlinuxarm.org/$arch/$repo
+          Server = http://de3.mirror.archlinuxarm.org/$arch/$repo
+          EOF
+          pacman-key --init
+          pacman-key --populate archlinuxarm
+          # kernel and firmware are of no use here; without them the update is about 340 MiB smaller
+          mapfile -t drop < <(pacman -Qq | grep -E '^linux-(aarch64|firmware)' || true)
+          [ "${#drop[@]}" -eq 0 ] || pacman -Rdd --noconfirm "${drop[@]}"
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base-devel git
+          useradd -m builder
+          sed -i "s/^#\?MAKEFLAGS=.*/MAKEFLAGS=\"-j$(nproc)\"/" /etc/makepkg.conf
+
+      - name: Build dependencies
+        shell: docker exec -e PKG arch bash -euo pipefail {0}
+        run: |
+          cd "/src/$PKG"
+          names() { bash -c 'source ./PKGBUILD; for a; do declare -n r=$a; printf "%s\n" "${r[@]}"; done' _ "$@" | sed 's/[<>=].*//; /^$/d' | sort -u; }
+          mapfile -t need < <(names makedepends checkdepends)
+          mapfile -t run < <(names depends)
+          for d in "${run[@]}"; do
+            # a runtime dependency that only the project's own repository has is no build dependency
+            if pacman -Sp "$d" > /dev/null 2>&1; then need+=("$d"); else echo "in no repository (runtime only): $d"; fi
+          done
+          echo "build dependencies: ${need[*]}"
+          pacman -S --noconfirm --needed --asdeps "${need[@]}"
+          find /var/cache/pacman/pkg -mindepth 1 -delete
+          df -h / | tail -n 1
+
+      - name: Versions to compare with the tablet (pacman -Q)
+        shell: docker exec -e PKG arch bash -euo pipefail {0}
+        run: |
+          for p in llvm-libs kwin libdisplay-info gstreamer qt6-base; do
+            repo=$(pacman -Si "$p" 2>/dev/null | awk '/^Version/ && !v {v = $3} END {print v}') || repo=-
+            here=$(pacman -Q "$p" 2>/dev/null | cut -d' ' -f2) || here=-
+            printf '%-16s repository %-20s installed here %s\n' "$p" "$repo" "$here"
+          done
+
+      - name: makepkg
+        shell: docker exec -e PKG arch bash -euo pipefail {0}
+        run: |
+          mkdir -p /build; cp -a "/src/$PKG" /build/; chown -R builder: /build
+          cd "/build/$PKG"
+          echo "$(nproc) cores, $(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo) MiB"
+          start=$(date +%s)
+          runuser -u builder -- env HOME=/home/builder PKGDEST=/build/out PKGEXT=.pkg.tar.zst \
+            PACKAGER='iceland project <noreply@iceland.invalid>' makepkg -d --noconfirm --skippgpcheck
+          echo "makepkg: $(( $(date +%s) - start )) s"
+          cp /build/out/*.pkg.tar.zst PKGBUILD /out/
+          df -h / | tail -n 1
+
+      - name: Package sanity
+        shell: docker exec -e PKG arch bash -euo pipefail {0}
+        run: |
+          export LC_ALL=C.UTF-8; cd /out
+          bad=0; err() { echo "::error title=$PKG::$*"; bad=1; }
+          mapfile -t names < <(bash -c 'source ./PKGBUILD; printf "%s\n" "${pkgname[@]}"')
+          ver=$(bash -c 'source ./PKGBUILD; echo "$pkgver-$pkgrel"')
+          needed=$(mktemp)
+          for n in "${names[@]}"; do
+            p=$(compgen -G "$n-$ver-*.pkg.tar.zst") || { err "no package $n-$ver"; continue; }
+            d=$(mktemp -d); bsdtar -xf "$p" -C "$d"
+            echo "::group::$p: $(find "$d" ! -type d ! -path "$d/.*" | wc -l) files"
+            grep -v '^makedepend = ' "$d/.PKGINFO"
+            echo "::endgroup::"
+            grep '^depend = ' "$d/.PKGINFO" >> "$needed" || true
+            for l in "pkgname = $n" "pkgver = $ver" "packager = iceland project <noreply@iceland.invalid>"; do
+              grep -qxF "$l" "$d/.PKGINFO" || err "$p: .PKGINFO without \"$l\""
+            done
+            while IFS= read -r -d '' f; do
+              libs=$({ readelf -d "$f" 2>/dev/null || true; } | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | sort | tr '\n' ' ')
+              if [ -n "$libs" ]; then echo "NEEDED by ${f#"$d"/}: $libs" | tee -a "$needed"; fi
+            done < <(find "$d" -type f ! -path "$d/.*" -print0 | sort -z)
+            paths=$(grep -rhaoE '/(home|Users)/[A-Za-z0-9._-]+|/root/[A-Za-z0-9._-]+' "$d" | grep -vxF /home/builder | sort -u | tr '\n' ' ' || true)
+            [ -z "$paths" ] || err "$p holds a path with a user name: $paths"
+            rm -rf "$d"
+          done
+          case $PKG in
+            mesa-iceland*)
+              if grep libdisplay-info "$needed"; then err "libdisplay-info is still needed"; fi
+              grep -q '^NEEDED by .* libLLVM\.so' "$needed" || err "no library is linked with libLLVM"
+              grep -q '^depend = libLLVM\.so=' "$needed" || echo "::warning title=$PKG::no versioned libLLVM.so dependency"
+              echo "LLVM: $(grep -oE 'libLLVM\.so[^ ]*' "$needed" | sort -u | tr '\n' ' ')$(pacman -Q llvm-libs)" ;;
+          esac
+          [ "$(compgen -G '*.pkg.tar.zst' | wc -l)" -eq "${#names[@]}" ] || err "other packages than ${names[*]}"
+          sha256sum -- *.pkg.tar.zst PKGBUILD > SHA256SUMS
+          cat SHA256SUMS
+          exit "$bad"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: arch-${{ matrix.package }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/out/*.pkg.tar.zst
+            ${{ runner.temp }}/out/PKGBUILD
+            ${{ runner.temp }}/out/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7

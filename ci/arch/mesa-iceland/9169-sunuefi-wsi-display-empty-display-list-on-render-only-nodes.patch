@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cryolitia PukNgae <cryolitia.pukngae@linux.dev>
+Date: Mon, 23 Nov 2026 16:11:07 +0800
+Subject: [PATCH] wsi/display: report an empty display list on render-only DRM
+ nodes
+
+drmModeGetResources() fails with EOPNOTSUPP on a render-only DRM primary
+node because the device lacks modesetting support. Treat EOPNOTSUPP like
+the case where there is no display fd, so enumeration succeeds on
+render-only devices; keep VK_ERROR_OUT_OF_HOST_MEMORY for ENOMEM and
+VK_ERROR_UNKNOWN (MR !46619) for other failures.
+
+Generated-by: LLM
+Origin: Project-SunUEFI patches/mesa/27.0/0002-vulkan-wsi-display-render-only.patch
+        (commit 2a79fdc1e1ea, 27 Nov 2026); the EOPNOTSUPP / ENOMEM part of it,
+        rebased onto MR !46619 head e32b2ddbf8a (iceland mesa5, 14 Dec 2026).
+Upstream: downstream; MR !46619 head no longer carries the EOPNOTSUPP case.
+---
+ src/vulkan/wsi/wsi_common_display.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index 04bf9e469e0..a0e9321d183 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -902,7 +902,14 @@ wsi_get_connectors(VkPhysicalDevice physicalDevice)
+    drmModeResPtr mode_res = drmModeGetResources(wsi->fd);
+ 
+    if (!mode_res) {
++      const int err = errno;
+       mtx_unlock(&wsi->connectors_mutex);
++
++      /* A render-only device has no modeset resources. */
++      if (err == EOPNOTSUPP)
++         return VK_SUCCESS;
++      if (err == ENOMEM)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
+       return VK_ERROR_UNKNOWN;
+    }
+ 
+-- 
+2.43.0
+

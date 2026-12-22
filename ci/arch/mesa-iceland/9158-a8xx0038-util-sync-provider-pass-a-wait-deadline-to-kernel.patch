@@ -1,0 +1,140 @@
+OnePlus Pad 4 (Adreno 840) Mesa package mesa-iceland -3, patch 9158
+Source:  https://github.com/joonhoekim/mesa-a8xx patches/0038-util-u_sync_provider-pass-a-wait-deadline-to-the-ker.patch at commit 12821ca8b24ce73929d1df7d1c84206568437843 (base mesa main f490b6723c60)
+Review:  not sent to Mesa upstream (no MR); taken by the project's decision (see wf/mesa3/BUILD-REPORT.md)
+Apply:   on mesa main 0242c59e165c41b3bfd2a52d897f8f15eb09fe80 (8 Dec 2026) after the patches before it, regenerated with git format-patch
+
+From 816c9224b76379ce1c21694883e9520f10598341 Mon Sep 17 00:00:00 2001
+From: Joonhoe Kim <26rote@gmail.com>
+Date: Tue, 6 Oct 2026 14:29:01 +0900
+Subject: [PATCH] util/u_sync_provider: pass a wait deadline to the kernel when
+ asked
+
+Since Linux 6.8, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE passes a deadline for
+the waited-on fences to the driver, which msm uses to raise the GPU
+clock. libdrm's wait helpers cannot pass a deadline.
+
+When the flag is set, issue the wait ioctls directly with a deadline of
+0 (due now), and drop the flag for good if the kernel rejects it.
+
+Assisted-by: LLM
+Signed-off-by: Joonhoe Kim <26rote@gmail.com>
+---
+ src/util/u_sync_provider.c | 79 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 79 insertions(+)
+
+diff --git a/src/util/u_sync_provider.c b/src/util/u_sync_provider.c
+index f211fafb82d..6df834e3c28 100644
+--- a/src/util/u_sync_provider.c
++++ b/src/util/u_sync_provider.c
+@@ -5,11 +5,14 @@
+ 
+ #include "util/u_memory.h"
+ #include "util/u_sync_provider.h"
++#include <errno.h>
++#include <stdint.h>
+ #include <xf86drm.h>
+ 
+ struct util_sync_provider_drm {
+    struct util_sync_provider base;
+    int drm_fd;
++   bool no_wait_deadline;
+ };
+ 
+ static int
+@@ -55,10 +58,73 @@ drm_syncobj_export_sync_file(struct util_sync_provider *p, uint32_t handle, int
+    return drmSyncobjExportSyncFile(drm_fd(p), handle, out_sync_file_fd);
+ }
+ 
++/* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE with a deadline of 0, i.e. already due, so that the
++ * driver can raise the GPU clock for the fences being waited on. libdrm cannot pass a deadline.
++ * Kernels before 6.8 reject the flag; then it is dropped from then on.
++ */
++static int
++drm_syncobj_wait_deadline(struct util_sync_provider *p, uint32_t *handles, uint64_t *points,
++                          unsigned num_handles, int64_t timeout_nsec, unsigned flags,
++                          uint32_t *first_signaled)
++{
++   struct util_sync_provider_drm *d = (struct util_sync_provider_drm *)p;
++   int ret;
++
++   if (points) {
++      struct drm_syncobj_timeline_wait args = {
++         .handles = (uintptr_t)handles,
++         .points = (uintptr_t)points,
++         .timeout_nsec = timeout_nsec,
++         .count_handles = num_handles,
++         .flags = flags,
++      };
++      ret = drmIoctl(d->drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args);
++      if (ret == 0 && first_signaled)
++         *first_signaled = args.first_signaled;
++   } else {
++      struct drm_syncobj_wait args = {
++         .handles = (uintptr_t)handles,
++         .timeout_nsec = timeout_nsec,
++         .count_handles = num_handles,
++         .flags = flags,
++      };
++      ret = drmIoctl(d->drm_fd, DRM_IOCTL_SYNCOBJ_WAIT, &args);
++      if (ret == 0 && first_signaled)
++         *first_signaled = args.first_signaled;
++   }
++   return ret < 0 ? -errno : ret;
++}
++
++static bool
++drm_syncobj_use_deadline(struct util_sync_provider *p, unsigned *flags)
++{
++   struct util_sync_provider_drm *d = (struct util_sync_provider_drm *)p;
++
++   if (!(*flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE))
++      return false;
++   if (d->no_wait_deadline) {
++      *flags &= ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
++      return false;
++   }
++   return true;
++}
++
+ static int
+ drm_syncobj_wait(struct util_sync_provider *p, uint32_t *handles, unsigned num_handles,
+                  int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
+ {
++   if (drm_syncobj_use_deadline(p, &flags)) {
++      int ret = drm_syncobj_wait_deadline(p, handles, NULL, num_handles, timeout_nsec, flags,
++                                          first_signaled);
++      if (ret != -EINVAL)
++         return ret;
++      flags &= ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
++      ret = drmSyncobjWait(drm_fd(p), handles, num_handles, timeout_nsec, flags, first_signaled);
++      if (ret != -EINVAL)
++         ((struct util_sync_provider_drm *)p)->no_wait_deadline = true;
++      return ret;
++   }
++
+    return drmSyncobjWait(drm_fd(p), handles, num_handles, timeout_nsec, flags, first_signaled);
+ }
+ 
+@@ -86,6 +152,19 @@ drm_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles, uint6
+                           unsigned num_handles, int64_t timeout_nsec, unsigned flags,
+                           uint32_t *first_signaled)
+ {
++   if (drm_syncobj_use_deadline(p, &flags)) {
++      int ret = drm_syncobj_wait_deadline(p, handles, points, num_handles, timeout_nsec, flags,
++                                          first_signaled);
++      if (ret != -EINVAL)
++         return ret;
++      flags &= ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
++      ret = drmSyncobjTimelineWait(drm_fd(p), handles, points, num_handles, timeout_nsec, flags,
++                                   first_signaled);
++      if (ret != -EINVAL)
++         ((struct util_sync_provider_drm *)p)->no_wait_deadline = true;
++      return ret;
++   }
++
+    return drmSyncobjTimelineWait(drm_fd(p), handles, points, num_handles, timeout_nsec, flags, first_signaled);
+ }
+ 
+-- 
+2.43.0
+
